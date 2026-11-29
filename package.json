@@ -12,7 +12,7 @@
     "test": "git diff --no-index --quiet mods/cache-handoff/hooks/naming.ts mods/rename-jira-stamp/hooks/naming.ts && claude plugin test mods/cache-handoff && claude plugin test mods/cache-keepalive && claude plugin test mods/guards && claude plugin test mods/port-guard && claude plugin test mods/rename-jira-stamp && claude plugin test mods/whoami"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.8",
+    "@biomejs/biome": "^2.6.9",
     "typescript": "^7.0.2"
   }
 }
