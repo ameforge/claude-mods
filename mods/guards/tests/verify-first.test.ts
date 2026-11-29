@@ -20,13 +20,18 @@ test("verify-first follows up an answer that lists unchecked items", async ($, o
     "Done.\n\nNot checked:\n- the Windows path",
     "- **Not verified**: the CI run",
     "Những gì chưa kiểm tra: build trên CI",
+    "Mình vẫn chưa kiểm tra `computeFinancialModel` có dữ liệu category.",
+    "- Script có thể bỏ sót. Tôi chưa kiểm tra trường hợp này.",
+    "I didn't verify the Windows path.",
   ]) {
     await $.turn.complete({...answer, answer: text} as never);
     // The follow-up's own answer ends the round.
     await $.turn.complete({...answer, answer: "Not checked: x"} as never);
   }
-  expect(prompts.length).toBe(3);
+  expect(prompts.length).toBe(6);
   expect(prompts[0]).toContain("verify it now");
+  // A 2026-11-13 follow-up assigned four Jira tickets nobody asked for.
+  expect(prompts[0]).toContain("stays in the list as a question");
 });
 
 test("verify-first leaves clean answers, subagents and interrupts alone", async ($, on) => {
@@ -34,6 +39,7 @@ test("verify-first leaves clean answers, subagents and interrupts alone", async 
   for (const text of [
     "Done.\n\nNot checked: none",
     "The old hook printed not checked items too.",
+    "Bạn hỏi mình chưa kiểm tra gì thì xem log.",
     "All green.",
   ]) {
     await $.turn.complete({...answer, answer: text} as never);

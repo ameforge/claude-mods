@@ -1,13 +1,16 @@
 // verify-first: a final reply that lists unchecked items is blocked once, so
 // the agent checks what it can before handing the list over.
-// START: the phrase opens a line (after an optional bullet, number, heading or bold marker).
+// START: the phrase opens a line or sentence (after an optional bullet, number, heading,
+// bold marker, or a first-person subject such as "Mình vẫn" or "I").
 // LABEL: the phrase sits in the first 40 chars of a line and ends in a colon.
 // Neither fires when "none" or "không có" follows the colon, nor on a phrase quoted mid-sentence.
 const UNCHECKED =
-  "(?:chưa (?:được )?(?:kiểm tra|đối chiếu|xác minh)|not (?:checked|done|verified))";
+  "(?:chưa (?:được )?(?:kiểm tra|đối chiếu|xác minh|check|test)|not (?:checked|done|verified|tested)" +
+  "|(?:did not|didn't|have not|haven't) (?:check(?:ed)?|verif(?:y|ied)|test(?:ed)?))";
+const SUBJECT = String.raw`(?:(?:mình|tôi|em|i)[ \t]+(?:(?:vẫn|cũng|còn)[ \t]+)?)?`;
 const NONE = String.raw`[ \t]*(?:\*\*|__)?[ \t]*(?:không có|none|nothing|n\/a)`;
 const START = new RegExp(
-  String.raw`^[ \t]*(?:[-*+]|\d+[.)]|#+)?[ \t]*(?:\*\*|__)?[ \t]*${UNCHECKED}(?![^:\n]{0,20}:${NONE})`,
+  String.raw`(?:^|[.!?][ \t]+)[ \t]*(?:[-*+]|\d+[.)]|#+)?[ \t]*(?:\*\*|__)?[ \t]*${SUBJECT}${UNCHECKED}(?![^:\n]{0,20}:${NONE})`,
   "im",
 );
 const LABEL = new RegExp(
@@ -16,7 +19,9 @@ const LABEL = new RegExp(
 );
 export const VERIFY_REASON =
   "For each unchecked item, verify it now if a read-only or local action in this session can " +
-  "(read code, run tests or scripts locally, read-only MCP or DB query). Never write to external " +
+  "(read code, run tests or scripts locally, read-only MCP or DB query). Verifying means reading only: " +
+  "an item that is an action not yet done (assign, comment, update a ticket, commit, push) stays in " +
+  "the list as a question to the user. Never write to external " +
   "systems, deploy, or access production to verify; for those, keep the item and ask the user one " +
   "question. Then rewrite the list with only what remains and why.";
 
