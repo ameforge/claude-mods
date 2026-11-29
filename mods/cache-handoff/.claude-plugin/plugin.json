@@ -1,6 +1,8 @@
 {
-  "author": {"name": "ame"},
-  "description": "Writes a session handoff when about 5 minutes of the 1h prompt cache remain on an idle session, then, once that cache has gone cold, opens a new conversation from the handoff or pins a notice.",
+  "author": {
+    "name": "ame"
+  },
+  "description": "Once an idle session's prompt cache has gone cold, has Haiku write a handoff from the transcript at the next prompt or resume, then opens a new conversation from it or pins a notice. The older handoff written before cold is a setting.",
   "name": "cache-handoff",
   "userConfig": {
     "coldAction": {
@@ -9,7 +11,14 @@
       "options": ["new", "notice", "off"],
       "title": "When the cache goes cold",
       "type": "string"
+    },
+    "warmHandoff": {
+      "default": "off",
+      "description": "on: also fork a handoff on the session's model about 6 minutes before the 1h cache goes cold, while it is still warm. off: write the handoff only when a cold session is used again.",
+      "options": ["off", "on"],
+      "title": "Write a handoff before the cache goes cold",
+      "type": "string"
     }
   },
-  "version": "0.6.0"
+  "version": "0.7.0"
 }

@@ -26,6 +26,8 @@ const TIER_SCAN_ROWS = 400;
 const STORE_MAX_AGE_MS = 7 * 24 * 60 * MINUTE_MS;
 const STORE_PREFIX = "handoff:";
 const NO_HANDOFF = "NO_HANDOFF";
+// How long Haiku may take on a handoff before the held prompts go back.
+const REBUILD_TIMEOUT_MS = 2 * MINUTE_MS;
 
 const HANDOFF_PROMPT = [
   "This session has been idle and its prompt cache is about to expire.",
@@ -53,6 +55,8 @@ const config = {
   coldAction: "new" as ColdAction,
   // The slash command's name: cache-handoff when another plugin owns handoff.
   command: "handoff",
+  // warmHandoff from /plugin configure: fork a handoff at [54m].
+  isWarmHandoff: false,
   leadMs: 6 * MINUTE_MS,
 };
 
@@ -62,6 +66,7 @@ const idle = {
   // plugin's such as cache-keepalive's: the cache goes cold one TTL after the
   // later of this and the last turn.
   forkedAt: undefined as number | undefined,
+  heldPrompts: [] as {text: string; isRelayed: boolean}[],
   isArmed: false,
   isColdHandled: false,
   isDisabled: false,
@@ -72,6 +77,8 @@ const idle = {
   // A prompt typed while the handoff forks: turn.start cannot tell that turn
   // from the fork's own, so prompt.submit marks it.
   isPromptedWhileWriting: false,
+  // Haiku is writing a handoff; the person's prompts wait in heldPrompts.
+  isRebuilding: false,
   isWriting: false,
   lastTurnEndAt: undefined as number | undefined,
   // The handoff the next typed prompt of the new conversation carries, and
@@ -81,6 +88,8 @@ const idle = {
   // Why the mod sits out the current gap, or undefined while it watches it.
   skipReason: undefined as string | undefined,
   transcriptPath: undefined as string | undefined,
+  // Main turns started so far, so a rebuild sees one that ran meanwhile.
+  turnStarts: 0,
 };
 
 let poller: Timer | undefined;
@@ -464,8 +473,120 @@ const clearNotice = ($: EngineInterface) => {
   $.ui.status(undefined);
 };
 
-// A resumed session whose cache went cold with no handoff written: Haiku
-// writes one from the transcript, so only a session that is reopened pays.
+const coldAt = (lastTurnEndAt: number) =>
+  Math.max(lastTurnEndAt, idle.forkedAt ?? 0) + config.cacheTtlMs;
+
+// The prompt that opens the new conversation, which carries the handoff once.
+const withPendingHandoff = async ($: EngineInterface, text: string) => {
+  if (idle.pendingHandoff === undefined) return text;
+  const carried = `${idle.pendingHandoff}\n\n${text}`;
+  if (idle.pendingKey !== undefined) await $.store.delete(idle.pendingKey);
+  idle.pendingHandoff = undefined;
+  idle.pendingKey = undefined;
+  return carried;
+};
+
+// Prompts held while Haiku wrote: a typed one goes back to the box ahead of
+// any new draft, a relayed one (asUser) is sent again, since nobody is at the
+// box to press Enter.
+const returnHeldPrompts = async ($: EngineInterface) => {
+  const held = idle.heldPrompts;
+  idle.heldPrompts = [];
+  // The mod's own submit skips its own prompt.submit hook, so it carries the
+  // handoff here.
+  for (const prompt of held.filter((p) => p.isRelayed))
+    void $.prompt
+      .submit({asUser: true, text: await withPendingHandoff($, prompt.text)})
+      .catch((error) =>
+        $.ui.log(
+          `cache-handoff: could not send the held prompt again: ${errorText(error)}`,
+        ),
+      );
+  const typed = held
+    .filter((p) => !p.isRelayed)
+    .map((p) => p.text)
+    .join("\n\n");
+  if (typed === "") return;
+  const box = await $.prompt.read();
+  if (box.text.includes(typed)) return;
+  const filled = await $.prompt.fill({
+    text: box.text.trim() === "" ? typed : `${typed}\n\n${box.text}`,
+  });
+  if (!filled.isFilled)
+    $.ui.log(`cache-handoff: could not put the held prompt back:\n\n${typed}`);
+};
+
+// Haiku writes the handoff from the transcript, never the session's model,
+// whose fork would re-cache the whole transcript.
+const buildHandoff = async ($: EngineInterface, key: string, now: number) => {
+  idle.isRebuilding = true;
+  const turnStarts = idle.turnStarts;
+  try {
+    const transcript = filteredTranscript(await $.session.messages());
+    if (transcript === "") {
+      $.ui.log("cache-handoff: no messages to build a handoff from");
+      return;
+    }
+    showNotice(
+      $,
+      "cache-handoff: building a handoff from the transcript, a few seconds...",
+    );
+    // A model blocked by managed settings rejects instead of resolving.
+    const reply = await $.model
+      .complete({
+        effort: "low",
+        maxTokens: 4096,
+        model: "haiku",
+        prompt: `<transcript>\n${transcript}\n</transcript>\n\n${HANDOFF_PROMPT}`,
+        timeoutMs: REBUILD_TIMEOUT_MS,
+      })
+      .catch((error: unknown) => ({
+        isAnswered: false as const,
+        reason: errorText(error),
+      }));
+    // A turn the person did not type, such as a peer's message, ran meanwhile
+    // and cached the old conversation again: the handoff is moot.
+    if (idle.turnStarts !== turnStarts) {
+      $.ui.log("cache-handoff: a turn ran while Haiku wrote, no handoff kept");
+      return;
+    }
+    if (!reply.isAnswered) {
+      showNotice(
+        $,
+        `cache-handoff: no handoff built (${reply.reason}); the session is kept as it is.`,
+      );
+      return;
+    }
+    if (reply.text.trim() === NO_HANDOFF) {
+      clearNotice($);
+      $.ui.log("cache-handoff: the work is finished, no handoff built");
+      return;
+    }
+    const stored: StoredHandoff = {
+      cwd: await $.session.cwd(),
+      text: reply.text,
+      writtenAt: now,
+    };
+    await $.store.set(key, stored);
+    if (config.coldAction === "new") {
+      try {
+        await startFromHandoff($, key, stored, now);
+        return;
+      } catch (error) {
+        $.ui.log(
+          `cache-handoff: could not open a new conversation: ${errorText(error)}`,
+        );
+      }
+    }
+    offerStored($, stored);
+  } finally {
+    idle.isRebuilding = false;
+    await returnHeldPrompts($);
+  }
+};
+
+// A resumed session whose cache went cold with no handoff written, so only a
+// session that is reopened pays for one.
 const rebuildIfCold = async ($: EngineInterface, key: string) => {
   const last = await readLastReply($);
   const now = await $.clock.now();
@@ -475,60 +596,21 @@ const rebuildIfCold = async ($: EngineInterface, key: string) => {
     last.tokens < MIN_CONTEXT_TOKENS
   )
     return;
-  const transcript = filteredTranscript(await $.session.messages());
-  if (transcript === "") {
-    $.ui.log("cache-handoff: no messages to build a handoff from");
-    return;
-  }
-  showNotice(
-    $,
-    "cache-handoff: building a handoff from the transcript, a few seconds...",
-  );
-  // A model blocked by managed settings rejects instead of resolving.
-  const reply = await $.model
-    .complete({
-      effort: "low",
-      maxTokens: 4096,
-      model: "haiku",
-      prompt: `<transcript>\n${transcript}\n</transcript>\n\n${HANDOFF_PROMPT}`,
-    })
-    .catch((error: unknown) => ({
-      isAnswered: false as const,
-      reason: errorText(error),
-    }));
-  // The person started a turn while Haiku wrote: the handoff is moot.
-  if (idle.isInTurn || idle.lastTurnEndAt !== undefined) return;
-  if (!reply.isAnswered) {
-    showNotice(
-      $,
-      `cache-handoff: no handoff built (${reply.reason}); the session is kept as it is.`,
-    );
-    return;
-  }
-  if (reply.text.trim() === NO_HANDOFF) {
-    clearNotice($);
-    $.ui.log("cache-handoff: the work is finished, no handoff built");
-    return;
-  }
-  const stored: StoredHandoff = {
-    cwd: await $.session.cwd(),
-    text: reply.text,
-    writtenAt: now,
-  };
-  await $.store.set(key, stored);
   idle.isColdHandled = true;
-  if (config.coldAction === "new") {
-    try {
-      await startFromHandoff($, key, stored, now);
-      return;
-    } catch (error) {
-      $.ui.log(
-        `cache-handoff: could not open a new conversation: ${errorText(error)}`,
-      );
-    }
-  }
-  offerStored($, stored);
+  await buildHandoff($, key, now);
 };
+
+// The person's first prompt after a watched gap went cold, in a session that
+// stayed open: no session.start comes, so the prompt starts the rebuild.
+const isColdPrompt = async ($: EngineInterface) =>
+  config.coldAction !== "off" &&
+  idle.isArmed &&
+  !idle.isInTurn &&
+  idle.lastTurnEndAt !== undefined &&
+  (await $.clock.now()) >= coldAt(idle.lastTurnEndAt);
+
+const HOLD_REASON =
+  "cache-handoff is building a handoff from the transcript; this prompt comes back once it is ready.";
 
 const handoffIfDue = async ($: EngineInterface, now: number) => {
   if (
@@ -571,9 +653,8 @@ const actIfCold = async ($: EngineInterface, now: number) => {
   )
     return;
   if (idle.lastTurnEndAt === undefined) return;
-  const coldAt =
-    Math.max(idle.lastTurnEndAt, idle.forkedAt ?? 0) + config.cacheTtlMs;
-  if (now < coldAt) return;
+  const coldTime = coldAt(idle.lastTurnEndAt);
+  if (now < coldTime) return;
   idle.isColdHandled = true;
   const key = storeKey(await $.session.id());
   const stored = await readStored($, key);
@@ -587,7 +668,7 @@ const actIfCold = async ($: EngineInterface, now: number) => {
       );
     }
   }
-  showNotice($, coldNotice(coldAt, stored));
+  showNotice($, coldNotice(coldTime, stored));
 };
 
 // A gap past the TTL that ended with no handoff, notice or log line leaves its
@@ -599,7 +680,11 @@ const reportSilentGap = ($: EngineInterface, now: number) => {
   const why = idle.isInTurn
     ? "the previous turn never completed"
     : idle.isArmed
-      ? `still armed, last poll ${Math.round((now - lastPollAt) / MINUTE_MS)} minutes ago`
+      ? !config.isWarmHandoff
+        ? config.coldAction === "off"
+          ? "coldAction off"
+          : "the turn did not start from the person's prompt"
+        : `still armed, last poll ${Math.round((now - lastPollAt) / MINUTE_MS)} minutes ago`
       : idle.skipReason;
   if (why !== undefined)
     $.ui.log(
@@ -610,7 +695,12 @@ const reportSilentGap = ($: EngineInterface, now: number) => {
 const poll = async ($: EngineInterface) => {
   const now = await $.clock.now();
   lastPollAt = now;
-  if (idle.isInTurn || idle.isWriting || idle.lastTurnEndAt === undefined)
+  if (
+    !config.isWarmHandoff ||
+    idle.isInTurn ||
+    idle.isWriting ||
+    idle.lastTurnEndAt === undefined
+  )
     return;
   await handoffIfDue($, now);
   await actIfCold($, now);
@@ -675,6 +765,7 @@ export const register: Register = (on, options) => {
   const action = options.coldAction;
   // 0.3.0 called the default new-session.
   config.coldAction = action === "notice" || action === "off" ? action : "new";
+  config.isWarmHandoff = options.warmHandoff === "on";
 
   on("session.start", async ($, e, next) => {
     config.cacheTtlMs = minutesToMs(
@@ -750,6 +841,41 @@ export const register: Register = (on, options) => {
       (e.origin.kind === "plugin" && e.origin.asUser === true);
     if (idle.isWriting && !e.isMeta && isPerson)
       idle.isPromptedWhileWriting = true;
+    // A slash command passes, so /handoff, /clear and /exit still work.
+    if (
+      isPerson &&
+      !e.isMeta &&
+      e.command === undefined &&
+      idle.pendingHandoff === undefined
+    ) {
+      if (!idle.isRebuilding && (await isColdPrompt($))) {
+        idle.isArmed = false;
+        idle.isColdHandled = true;
+        idle.isRebuilding = true;
+        const now = await $.clock.now();
+        const key = storeKey(await $.session.id());
+        // After the hook, so /clear finds the session idle.
+        $.clock.after(0, () => {
+          void buildHandoff($, key, now).catch((error) =>
+            $.ui.log(
+              `cache-handoff: could not build a handoff: ${errorText(error)}`,
+            ),
+          );
+        });
+      }
+      if (idle.isRebuilding) {
+        idle.heldPrompts.push({
+          isRelayed: e.origin.kind === "plugin",
+          text: e.text,
+        });
+        return {
+          drop:
+            e.attachments === undefined || e.attachments.length === 0
+              ? HOLD_REASON
+              : `${HOLD_REASON} Its attachments are not kept, so add them again.`,
+        };
+      }
+    }
     if (
       idle.pendingHandoff === undefined ||
       e.command !== undefined ||
@@ -758,18 +884,18 @@ export const register: Register = (on, options) => {
     ) {
       return next(e);
     }
-    const text = `${idle.pendingHandoff}\n\n${e.text}`;
-    if (idle.pendingKey !== undefined) await $.store.delete(idle.pendingKey);
-    idle.pendingHandoff = undefined;
-    idle.pendingKey = undefined;
-    return next({...e, text});
-  }).catch((_$, e, next) => next(e));
+    return next({...e, text: await withPendingHandoff($, e.text)});
+  }).catch((_$, e, next) =>
+    // While Haiku writes, a broken hook must not let the prompt in.
+    !next.called && idle.isRebuilding ? {drop: HOLD_REASON} : next(e),
+  );
 
   // Turns raised while the handoff forks are the mod's own, never the person's.
   on("turn.start", async ($, e, next) => {
     if (e.agentId === undefined && !idle.isWriting) {
       reportSilentGap($, await $.clock.now());
       idle.isInTurn = true;
+      idle.turnStarts += 1;
       // The person is back in this conversation: its handoff is moot.
       if (idle.pendingHandoff === undefined)
         await $.store.delete(storeKey(await $.session.id()));
