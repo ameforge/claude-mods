@@ -1,4 +1,4 @@
-import type {On} from "claude-code";
+import type {On, SessionMessage} from "claude-code";
 import {
   expect,
   mock,
@@ -36,6 +36,11 @@ type EngineOptions = {
   transcriptAt?: string;
   // Runs while the fork is answering, as a person typing meanwhile.
   duringFork?: () => Promise<void>;
+  // What $.session.messages() holds, as a resumed session loaded it.
+  messages?: SessionMessage[];
+  // Haiku's reply to $.model.complete: its text, a reason it gave none, or a
+  // rejection.
+  completeReply?: {text: string} | "api-error" | "reject";
 };
 
 // rg over `transcript` as the mod runs it: the rows matching `-e`, or with
@@ -184,6 +189,33 @@ const engine = (
       },
     };
   });
+  on("session.messages", () => ({
+    value: options.messages ?? [],
+  }));
+  const completions: {model: string; prompt: string}[] = [];
+  on("model.complete", (_$, e) => {
+    completions.push({model: e.model, prompt: e.prompt});
+    const reply = options.completeReply ?? {text: "rebuilt body"};
+    if (reply === "reject") throw new Error("model blocked");
+    const usage = {
+      cache_creation_input_tokens: 0,
+      cache_read_input_tokens: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+    };
+    return {
+      value:
+        typeof reply !== "string"
+          ? {isAnswered: true as const, text: reply.text, usage}
+          : {
+              error: "invalid_request" as const,
+              isAnswered: false as const,
+              reason: reply,
+              status: 400,
+              usage,
+            },
+    };
+  });
   on("ui.status", (_$, e) => {
     statuses.push(e.text);
     return {value: undefined};
@@ -194,7 +226,16 @@ const engine = (
     logs.push(e.text);
     return {value: undefined};
   });
-  return {commands, forks, logs, notices, prompts, statuses, store};
+  return {
+    commands,
+    completions,
+    forks,
+    logs,
+    notices,
+    prompts,
+    statuses,
+    store,
+  };
 };
 
 const cacheWrite = (tier: "1h" | "5m") => {
@@ -738,3 +779,166 @@ test("a taken /handoff falls back to /cache-handoff and session.start runs on", 
   });
   expect(answer.text).toContain("Usage: /cache-handoff off | on | now");
 });
+
+// A resumed session whose last reply ended at 09:00 UTC with `tokens` of
+// context, its cache write on a 1h tier, and one subagent reply after it.
+const LAST_REPLY_AT = Date.parse("2026-11-28T09:00:00.000Z");
+const lastReply = (tokens: number) =>
+  [
+    JSON.stringify({
+      isSidechain: false,
+      message: {
+        usage: {
+          cache_creation: {ephemeral_1h_input_tokens: 500},
+          cache_creation_input_tokens: 500,
+          cache_read_input_tokens: tokens - 502,
+          input_tokens: 2,
+        },
+      },
+      timestamp: "2026-11-28T09:00:00.000Z",
+      type: "assistant",
+    }),
+    JSON.stringify({
+      isSidechain: true,
+      message: {usage: {input_tokens: 9}},
+      timestamp: "2026-11-28T09:30:00.000Z",
+      type: "assistant",
+    }),
+  ].join("\n");
+
+const resumed: SessionMessage[] = [
+  {role: "user", text: "old work before the compaction", toolUses: []},
+  {
+    role: "user",
+    text: "This session is being continued from a previous conversation that ran out of context. Summary: the mod.",
+    toolUses: [],
+  },
+  {
+    role: "assistant",
+    text: "Reading the hook.",
+    toolUses: [
+      {
+        input: {file_path: "hooks/register.ts"},
+        text: "line one\nline two",
+        tool: "Read",
+        tool_use_id: "u1",
+      },
+    ],
+  },
+  {role: "user", text: "ship it", toolUses: []},
+];
+
+const resume = async (
+  $: Parameters<TestBody>[0],
+  clock: {advance: (ms: number) => Promise<void>},
+) => {
+  await $.session.start({
+    cwd: "D:/ws/demo",
+    isInteractive: true,
+    surface: null,
+  });
+  await clock.advance(1);
+};
+
+test("a resumed cold session of 50k or more gets a Haiku handoff and opens a new conversation from it", async ($, on) => {
+  const clock = mock.clock(on, {now: LAST_REPLY_AT + 20 * 60 * MINUTE});
+  const {completions, statuses, commands, prompts} = engine(
+    on,
+    lastReply(80_000),
+    {messages: resumed},
+  );
+  await resume($, clock);
+
+  expect(completions.length).toBe(1);
+  expect(completions[0]?.model).toBe("haiku");
+  const sent = completions[0]?.prompt ?? "";
+  expect(sent).not.toContain("old work before the compaction");
+  expect(sent).toContain("Summary: the mod.");
+  expect(sent).toContain(
+    '[Read {"file_path":"hooks/register.ts"}] -> line one line two',
+  );
+  expect(sent).toContain("User: ship it");
+  expect(statuses[0]).toContain("building a handoff from the transcript");
+  expect(commands[0]).toBe("clear");
+
+  await $.prompt.submit({origin: {kind: "composer"}, text: "go", wait: false});
+  expect(prompts[0]).toContain("rebuilt body");
+  expect(prompts[0]).toContain("claude --resume session-1");
+});
+
+const quietCases: [string, number, number][] = [
+  ["a session resumed while its cache is warm", 30 * MINUTE, 80_000],
+  ["a cold session under 50k", 20 * 60 * MINUTE, 20_000],
+];
+for (const [name, gap, tokens] of quietCases) {
+  test(`builds no handoff for ${name}`, async ($, on) => {
+    const clock = mock.clock(on, {now: LAST_REPLY_AT + gap});
+    const {completions, statuses, store} = engine(on, lastReply(tokens), {
+      messages: resumed,
+    });
+    await resume($, clock);
+    expect(completions.length).toBe(0);
+    expect(statuses.length).toBe(0);
+    expect(store.size).toBe(0);
+  });
+}
+
+test("builds no handoff for a new session with no reply yet", async ($, on) => {
+  const clock = mock.clock(on, {now: LAST_REPLY_AT + 20 * 60 * MINUTE});
+  const {completions, statuses} = engine(on, "", {messages: resumed});
+  await resume($, clock);
+  expect(completions.length).toBe(0);
+  expect(statuses.length).toBe(0);
+});
+
+for (const reply of ["api-error", "reject"] as const) {
+  test(`keeps the session as it is when Haiku gives ${reply === "reject" ? "a rejection" : "an API error"}`, async ($, on) => {
+    const clock = mock.clock(on, {now: LAST_REPLY_AT + 20 * 60 * MINUTE});
+    const {statuses, store, commands} = engine(on, lastReply(80_000), {
+      completeReply: reply,
+      messages: resumed,
+    });
+    await resume($, clock);
+    expect(statuses.at(-1)).toContain("the session is kept as it is");
+    expect(store.size).toBe(0);
+    expect(commands.length).toBe(0);
+  });
+}
+
+test("keeps nothing when Haiku says the work is finished", async ($, on) => {
+  const clock = mock.clock(on, {now: LAST_REPLY_AT + 20 * 60 * MINUTE});
+  const {statuses, store, commands} = engine(on, lastReply(80_000), {
+    completeReply: {text: "NO_HANDOFF"},
+    messages: resumed,
+  });
+  await resume($, clock);
+  expect(statuses.at(-1)).toBeUndefined();
+  expect(store.size).toBe(0);
+  expect(commands.length).toBe(0);
+});
+
+test(
+  "with coldAction notice the built handoff waits for /handoff now",
+  {options: {coldAction: "notice"}},
+  async ($, on) => {
+    const clock = mock.clock(on, {now: LAST_REPLY_AT + 20 * 60 * MINUTE});
+    const {statuses, store, commands} = engine(on, lastReply(80_000), {
+      messages: resumed,
+    });
+    await resume($, clock);
+    expect(commands.length).toBe(0);
+    expect(store.size).toBe(1);
+    expect(statuses.at(-1)).toContain("/handoff now");
+  },
+);
+
+test(
+  "with coldAction off a cold resume builds nothing",
+  {options: {coldAction: "off"}},
+  async ($, on) => {
+    const clock = mock.clock(on, {now: LAST_REPLY_AT + 20 * 60 * MINUTE});
+    const {completions} = engine(on, lastReply(80_000), {messages: resumed});
+    await resume($, clock);
+    expect(completions.length).toBe(0);
+  },
+);

@@ -21,6 +21,12 @@ With cache-keepalive installed, each refresh it makes keeps the cache warm for a
 
 Your old conversation is never changed. The carried handoff ends with the command to reopen it in full: `claude --resume <old id>`.
 
+## Resuming a session that went cold without a handoff
+
+If you closed Claude Code before the 54 min step, the session has no handoff. When you later run `claude --resume <id>` on it, and its last reply is more than an hour old and held 50k context tokens or more, the mod asks Haiku to write the handoff from the transcript instead. A line under the prompt says it is building one, which takes a few seconds. Haiku reads only the part after the last compaction: your prompts and Claude's replies in full, and each tool call with its result cut to one line. With `coldAction` at `new` the mod then opens the new conversation from that handoff, as at 114 min; with `notice` it only offers it for `/handoff now`. If Haiku fails, or the transcript is too long for it, a notice says so and the resumed session stays as it is. If Haiku finds the work finished, nothing happens.
+
+This way you pay for a handoff only on the sessions you actually reopen, at Haiku's price, instead of re-caching the whole transcript on your next prompt.
+
 On the 5 minute cache tier there is not enough time to write a handoff, so the mod does nothing for that conversation: no handoff and no reminder.
 
 Left unset, Claude Code picks the tier itself: 1 hour on a subscription within its usage limits, 5 minutes on an API key, Bedrock, Vertex or Foundry. To keep the 1 hour tier, and with it the handoff, add `"promptCacheTtl": "1h"` to your `settings.json` (or set `CLAUDE_CODE_PROMPT_CACHE_TTL=1h`). A 1 hour cache write costs more than a 5 minute one, so this is your call.
@@ -53,11 +59,11 @@ To stamp a name on a conversation yourself, the way a handoff does, install the 
 
 Set `coldAction` in `/plugin configure`:
 
-| Value           | When the cache goes cold                                                                                 |
-| --------------- | -------------------------------------------------------------------------------------------------------- |
-| `new` (default) | Open a new conversation from the handoff, as described above.                                            |
-| `notice`        | Only show a reminder under the prompt; `/handoff now` still opens the new conversation when you want it. |
-| `off`           | Do nothing at cold. The handoff is still written at 54 min and kept until your next turn.                |
+| Value           | When the cache goes cold                                                                                                         |
+| --------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `new` (default) | Open a new conversation from the handoff, as described above.                                                                    |
+| `notice`        | Only show a reminder under the prompt; `/handoff now` still opens the new conversation when you want it.                         |
+| `off`           | Do nothing at cold, and build no handoff on a cold resume. The handoff is still written at 54 min and kept until your next turn. |
 
 To try the whole cycle in a few minutes, shorten the timings before starting Claude Code:
 
@@ -71,6 +77,7 @@ CACHE_HANDOFF_TTL_MIN=3 CACHE_HANDOFF_LEAD_MIN=1 claude
 
 ## Good to know
 
+- A cold resume with no handoff costs one Haiku call over the filtered transcript, and nothing on a session you never reopen.
 - Writing the handoff is one extra model call per long idle gap. It reads the warm cache, so it is cheap, and it also keeps the cache warm for another hour.
 - Only your own prompt takes the handoff: one you type, or one a plugin relays as your words with `asUser`, such as a message from your phone. Messages from other sessions and other plugin prompts pass through unchanged.
 - The new conversation does not inherit the old one's todo list, permissions granted during that session, or background tasks.

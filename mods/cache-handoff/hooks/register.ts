@@ -1,4 +1,9 @@
-import type {EngineInterface, Register, Timer} from "claude-code";
+import type {
+  EngineInterface,
+  Register,
+  SessionMessage,
+  Timer,
+} from "claude-code";
 import {
   errorText,
   nameSession,
@@ -342,6 +347,189 @@ const carryHandoff = async (
   );
 };
 
+// The fields of a main-thread reply's row that say when it ended and how big
+// the context was, as `rg -n -o` prints them.
+const TURN_FIELDS =
+  '"isSidechain":true|"type":"assistant"|"timestamp":"[^"]+"|"(input_tokens|cache_creation_input_tokens|cache_read_input_tokens)":[0-9]+';
+
+// The end and context size of the transcript's newest main-thread reply, or
+// undefined for a session with none.
+const lastReplyOf = (printed: string) => {
+  const rows = new Map<number, string[]>();
+  for (const line of printed.split("\n")) {
+    const at = line.indexOf(":");
+    if (at > 0) {
+      const row = Number(line.slice(0, at));
+      rows.set(row, [...(rows.get(row) ?? []), line.slice(at + 1)]);
+    }
+  }
+  for (const row of [...rows.keys()].sort((a, b) => b - a)) {
+    const fields = rows.get(row) ?? [];
+    if (
+      fields.includes('"isSidechain":true') ||
+      !fields.includes('"type":"assistant"')
+    )
+      continue;
+    const value = (name: string) =>
+      fields
+        .find((field) => field.startsWith(`"${name}":`))
+        ?.slice(name.length + 3);
+    const tokens = [
+      "input_tokens",
+      "cache_creation_input_tokens",
+      "cache_read_input_tokens",
+    ]
+      .map((name) => Number(value(name) ?? 0))
+      .reduce((sum, n) => sum + n, 0);
+    const at = Date.parse(String(value("timestamp")).replace(/"/g, ""));
+    // A synthetic reply (an API error) carries no usage.
+    if (tokens > 0 && Number.isFinite(at)) return {at, tokens};
+  }
+  return undefined;
+};
+
+const readLastReply = async ($: EngineInterface) => {
+  const path = await transcriptPath($);
+  try {
+    const found = await $.process.run([
+      "rg",
+      "--no-config",
+      "-n",
+      "-o",
+      "-e",
+      TURN_FIELDS,
+      "--",
+      path,
+    ]);
+    // The first 4 MiB are kept, so a cut output may miss the newest reply.
+    if (found.exitCode > 1 || found.isStdoutTruncated) return undefined;
+    return lastReplyOf(found.stdout);
+  } catch {
+    // no rg on PATH
+  }
+  try {
+    const pattern = new RegExp(TURN_FIELDS, "g");
+    const printed = String(await $.fs.read(path))
+      .split("\n")
+      .flatMap((row, i) =>
+        [...row.matchAll(pattern)].map(([match]) => `${i + 1}:${match}`),
+      )
+      .join("\n");
+    return lastReplyOf(printed);
+  } catch {
+    return undefined;
+  }
+};
+
+const COMPACT_SUMMARY =
+  "This session is being continued from a previous conversation";
+const TOOL_LINE_CHARS = 160;
+
+const oneLine = (text: string) => {
+  const line = text.replace(/\s+/g, " ").trim();
+  return line.length > TOOL_LINE_CHARS
+    ? `${line.slice(0, TOOL_LINE_CHARS)}...`
+    : line;
+};
+
+// The conversation since its last compaction: the person's and Claude's text,
+// each tool call and its result on one line.
+const filteredTranscript = (messages: readonly SessionMessage[]) => {
+  const start = messages.findLastIndex(
+    (m) => m.role === "user" && m.text.startsWith(COMPACT_SUMMARY),
+  );
+  return messages
+    .slice(Math.max(start, 0))
+    .flatMap((m) => [
+      ...(m.text.trim() === ""
+        ? []
+        : [`${m.role === "user" ? "User" : "Claude"}: ${m.text.trim()}`]),
+      ...m.toolUses.map(
+        (use) =>
+          `[${use.tool} ${oneLine(JSON.stringify(use.input))}] -> ${oneLine(use.text ?? "")}`,
+      ),
+    ])
+    .join("\n\n");
+};
+
+const offerStored = ($: EngineInterface, stored: StoredHandoff) => {
+  showNotice(
+    $,
+    `Handoff from ${dateTime(stored.writtenAt)} stored. Run /${config.command} now to continue from it.`,
+  );
+};
+
+const clearNotice = ($: EngineInterface) => {
+  idle.isNoticeShown = false;
+  $.ui.status(undefined);
+};
+
+// A resumed session whose cache went cold with no handoff written: Haiku
+// writes one from the transcript, so only a session that is reopened pays.
+const rebuildIfCold = async ($: EngineInterface, key: string) => {
+  const last = await readLastReply($);
+  const now = await $.clock.now();
+  if (
+    last === undefined ||
+    now - last.at < config.cacheTtlMs ||
+    last.tokens < MIN_CONTEXT_TOKENS
+  )
+    return;
+  const transcript = filteredTranscript(await $.session.messages());
+  if (transcript === "") {
+    $.ui.log("cache-handoff: no messages to build a handoff from");
+    return;
+  }
+  showNotice(
+    $,
+    "cache-handoff: building a handoff from the transcript, a few seconds...",
+  );
+  // A model blocked by managed settings rejects instead of resolving.
+  const reply = await $.model
+    .complete({
+      effort: "low",
+      maxTokens: 4096,
+      model: "haiku",
+      prompt: `<transcript>\n${transcript}\n</transcript>\n\n${HANDOFF_PROMPT}`,
+    })
+    .catch((error: unknown) => ({
+      isAnswered: false as const,
+      reason: errorText(error),
+    }));
+  // The person started a turn while Haiku wrote: the handoff is moot.
+  if (idle.isInTurn || idle.lastTurnEndAt !== undefined) return;
+  if (!reply.isAnswered) {
+    showNotice(
+      $,
+      `cache-handoff: no handoff built (${reply.reason}); the session is kept as it is.`,
+    );
+    return;
+  }
+  if (reply.text.trim() === NO_HANDOFF) {
+    clearNotice($);
+    $.ui.log("cache-handoff: the work is finished, no handoff built");
+    return;
+  }
+  const stored: StoredHandoff = {
+    cwd: await $.session.cwd(),
+    text: reply.text,
+    writtenAt: now,
+  };
+  await $.store.set(key, stored);
+  idle.isColdHandled = true;
+  if (config.coldAction === "new") {
+    try {
+      await startFromHandoff($, key, stored, now);
+      return;
+    } catch (error) {
+      $.ui.log(
+        `cache-handoff: could not open a new conversation: ${errorText(error)}`,
+      );
+    }
+  }
+  offerStored($, stored);
+};
+
 const handoffIfDue = async ($: EngineInterface, now: number) => {
   if (
     !idle.isArmed ||
@@ -528,10 +716,17 @@ export const register: Register = (on, options) => {
       await carryHandoff($, key, stored, stored.fromSessionId);
     } else if (stored !== undefined) {
       // A session resumed after Claude Code closed before its cache went cold.
-      showNotice(
-        $,
-        `Handoff from ${dateTime(stored.writtenAt)} stored. Run /${config.command} now to continue from it.`,
-      );
+      offerStored($, stored);
+    } else if (config.coldAction !== "off") {
+      // After the hook, so a slow Haiku call does not hold up the start and
+      // /clear finds the session idle.
+      $.clock.after(0, () => {
+        void rebuildIfCold($, key).catch((error) =>
+          $.ui.log(
+            `cache-handoff: could not build a handoff: ${errorText(error)}`,
+          ),
+        );
+      });
     }
     return next(e);
   });

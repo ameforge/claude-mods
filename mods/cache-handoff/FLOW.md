@@ -2,7 +2,7 @@
 
 How the mod behaves across one idle gap on the main session, with `coldAction` at its default, `new`. Times count from the end of the last turn and assume the 1h cache tier.
 
-Status: 0.4.6 is implemented in `hooks/register.ts`, with the transcript naming in `hooks/naming.ts`, and passes its mock tests.
+Status: 0.6.0 is implemented in `hooks/register.ts`, with the transcript naming in `hooks/naming.ts`, and passes its mock tests.
 
 Live checks:
 
@@ -32,6 +32,29 @@ Live checks:
 ```
 
 Any new turn in the old conversation before [114m] deletes the stored handoff, and the next idle gap starts over. That includes a turn started by a finished background task or a message from another session, not only a prompt you type.
+
+## Cold resume with no handoff
+
+A session closed before [54m] has no handoff. On `session.start`, when none is stored under the session id and `coldAction` is not `off`, the mod checks the transcript just after the hook returns:
+
+```
+ session.start   no stored handoff, coldAction new or notice
+ rg -n -o        newest main-thread reply: its timestamp and context tokens
+                 (input + cache creation + cache read)
+                 no reply (a new session), under one TTL old, or under 50k: stop
+ messages        $.session.messages() from the last compact summary on:
+                 user and Claude text kept, each tool call and result on one line
+ status line     building a handoff from the transcript
+ Haiku           $.model.complete({model: "haiku", effort: "low"}) with HANDOFF_PROMPT
+                 error, rejection or too long: notice, the session stays as it is
+                 NO_HANDOFF: status cleared, nothing kept
+                 a turn started meanwhile: dropped
+ store           saved as a normal handoff, then coldAction:
+                 new: /clear, /rename, carried by the first prompt (as at [114m])
+                 notice: Run /handoff now to continue from it
+```
+
+It uses `$.model.complete`, not `$.model.fork`, because a fork always runs on the session's model and would re-cache the whole transcript at that model's price.
 
 ## Write once, apply later
 
@@ -90,11 +113,11 @@ flowchart TD
 
 ## Settings
 
-| Name                     | Where               | Default | Purpose                                                                                                                                                                                                                                                                                                                                       |
-| ------------------------ | ------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `coldAction`             | `/plugin configure` | `new`   | When the cache goes cold: `new` opens a new conversation from the handoff, named `<old name>_YYYYMMDD_HHMMSS`, and leaves the old one whole for `claude --resume`; `notice` pins a reminder; `off` does nothing at cold, though the [54m] handoff is still written (one model call) and stays stored for `/handoff now` until your next turn. |
-| `CACHE_HANDOFF_TTL_MIN`  | environment         | 60      | Cache TTL in minutes, shortened for live tests.                                                                                                                                                                                                                                                                                               |
-| `CACHE_HANDOFF_LEAD_MIN` | environment         | 6       | Minutes before cold at which the handoff is written.                                                                                                                                                                                                                                                                                          |
+| Name                     | Where               | Default | Purpose                                                                                                                                                                                                                                                                                                                                                                              |
+| ------------------------ | ------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `coldAction`             | `/plugin configure` | `new`   | When the cache goes cold: `new` opens a new conversation from the handoff, named `<old name>_YYYYMMDD_HHMMSS`, and leaves the old one whole for `claude --resume`; `notice` pins a reminder; `off` does nothing at cold and builds no handoff on a cold resume, though the [54m] handoff is still written (one model call) and stays stored for `/handoff now` until your next turn. |
+| `CACHE_HANDOFF_TTL_MIN`  | environment         | 60      | Cache TTL in minutes, shortened for live tests.                                                                                                                                                                                                                                                                                                                                      |
+| `CACHE_HANDOFF_LEAD_MIN` | environment         | 6       | Minutes before cold at which the handoff is written.                                                                                                                                                                                                                                                                                                                                 |
 
 ## What each step touches
 
@@ -104,6 +127,9 @@ flowchart TD
 | Context threshold                               | `$.session.usage()`                                        | none                                                                                                                                                                      |
 | Find cache tier, at turn end and again at [54m] | `$.process.run(['rg', '-n', '-o', ...])`, else `$.fs.read` | session transcript `.jsonl`, its path from `classic.Stop` or derived from the session root (not a shell `cd`) and session id under `CLAUDE_CONFIG_DIR` (else `~/.claude`) |
 | Write handoff                                   | `$.model.fork`                                             | none                                                                                                                                                                      |
+| Cold resume: last reply and its context         | `$.process.run(['rg', '-n', '-o', ...])`, else `$.fs.read` | session transcript `.jsonl`, the newest main-thread assistant row                                                                                                         |
+| Cold resume: transcript text                    | `$.session.messages()`                                     | none                                                                                                                                                                      |
+| Cold resume: write handoff                      | `$.model.complete` with `haiku`                            | none                                                                                                                                                                      |
 | Keep handoff                                    | `$.store`                                                  | none, local to Claude Code                                                                                                                                                |
 | Read old name                                   | `$.process.run(['rg', ...])`, else `$.fs.read`             | transcript `custom-title` rows                                                                                                                                            |
 | New conversation                                | `$.command.run` for `clear` and `rename`                   | none                                                                                                                                                                      |
@@ -118,6 +144,9 @@ flowchart TD
 - A prompt typed while the handoff fork runs drops that handoff, so the mod never clears a conversation the person is back in.
 - If the 5m tier only shows in the transcript at [54m] (the turn ended before its cache write was saved), the mod stops there, with no handoff and no reminder.
 - A gap past the TTL that ended silently (sat out at [0m], still armed because no poll ran, or a turn that never completed) gets one `$.ui.log` line with the reason at the next main turn's start, so the transcript shows why no handoff came. A gap the mod already reported (handoff, cold notice, or a log at [54m]) gets none.
+- A cold resume rebuild relies on `$.session.messages()` holding the resumed conversation when `session.start` has returned; this has not been checked live yet. If it is empty, the mod logs that and does nothing. `SessionStart` carries no transcript path, so the rebuild derives it from the session root and id, as the tier read does.
+- The rebuild finds the compaction by the summary message Claude Code writes after it (`This session is being continued from a previous conversation...`), since the messages carry no boundary flag.
+- An `rg` output over 4 MiB is cut, so the newest reply may be missing from it; the rebuild then does nothing.
 - The handoff is no longer sent to mcp-memory-service, so `session-start.js` and other providers (Codex, opencode, Gemini) do not see it.
 - The new conversation starts without the old one's session state: its todo list, permissions granted during the session, and background tasks.
 - Only the person's prompt takes the handoff: one typed in the composer, or one a plugin relays as their own words with `asUser` (such as a phone bridge). Messages from other sessions and other plugin prompts pass through unchanged.
