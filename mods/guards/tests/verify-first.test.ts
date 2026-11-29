@@ -32,6 +32,8 @@ test("verify-first follows up an answer that lists unchecked items", async ($, o
   expect(prompts[0]).toContain("verify it now");
   // A 2026-11-13 follow-up assigned four Jira tickets nobody asked for.
   expect(prompts[0]).toContain("stays in the list as a question");
+  // 20 of 76 follow-ups to a Vietnamese conversation were answered in English.
+  expect(prompts[0]).toEndWith("not the language of this prompt.");
 });
 
 test("verify-first leaves clean answers, subagents and interrupts alone", async ($, on) => {

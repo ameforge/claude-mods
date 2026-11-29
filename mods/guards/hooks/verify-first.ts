@@ -23,7 +23,8 @@ export const VERIFY_REASON =
   "an item that is an action not yet done (assign, comment, update a ticket, commit, push) stays in " +
   "the list as a question to the user. Never write to external " +
   "systems, deploy, or access production to verify; for those, keep the item and ask the user one " +
-  "question. Then rewrite the list with only what remains and why.";
+  "question. Then rewrite the list with only what remains and why. " +
+  "Reply in the language of the user's last message, not the language of this prompt.";
 
 export const listsUnchecked = (text: string) =>
   START.test(text) || LABEL.test(text);
