@@ -546,16 +546,20 @@ export const register: Register = (on, options) => {
         : next(e),
   );
 
-  // The first prompt the person types in the new conversation opens with the
-  // handoff; a notification or a peer's message does not take it.
+  // The first prompt the person sends in the new conversation opens with the
+  // handoff, typed or relayed by a plugin as their own words (asUser, such as
+  // a phone bridge); a notification or a peer's message does not take it.
   on("prompt.submit", async ($, e, next) => {
-    if (idle.isWriting && !e.isMeta && e.origin.kind === "composer")
+    const isPerson =
+      e.origin.kind === "composer" ||
+      (e.origin.kind === "plugin" && e.origin.asUser === true);
+    if (idle.isWriting && !e.isMeta && isPerson)
       idle.isPromptedWhileWriting = true;
     if (
       idle.pendingHandoff === undefined ||
       e.command !== undefined ||
       e.isMeta ||
-      e.origin.kind !== "composer"
+      !isPerson
     ) {
       return next(e);
     }

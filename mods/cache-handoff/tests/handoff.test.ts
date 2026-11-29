@@ -263,13 +263,22 @@ test("writes the handoff, then opens a new named conversation once the refreshed
   expect(commands.length).toBe(2);
 
   await $.prompt.submit({
-    origin: {kind: "composer"},
+    origin: {kind: "plugin", name: "notifier"},
+    text: "a notice",
+    wait: false,
+  });
+  expect(prompts[0]).toBe("a notice");
+  expect(store.size).toBe(1);
+
+  // A phone bridge relays the person's own words with asUser.
+  await $.prompt.submit({
+    origin: {asUser: true, kind: "plugin", name: "orregram"},
     text: "carry on",
     wait: false,
   });
-  expect(prompts[0]).toContain("handoff body");
-  expect(prompts[0]).toContain("claude --resume session-1");
-  expect(prompts[0]).toEndWith("carry on");
+  expect(prompts[1]).toContain("handoff body");
+  expect(prompts[1]).toContain("claude --resume session-1");
+  expect(prompts[1]).toEndWith("carry on");
   expect(store.size).toBe(0);
 
   await $.prompt.submit({
@@ -277,7 +286,7 @@ test("writes the handoff, then opens a new named conversation once the refreshed
     text: "and then",
     wait: false,
   });
-  expect(prompts[1]).toBe("and then");
+  expect(prompts[2]).toBe("and then");
 });
 
 // Stands in for cache-keepalive: one refresh fork 55 minutes after a turn.
