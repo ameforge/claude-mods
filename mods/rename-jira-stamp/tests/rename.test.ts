@@ -139,6 +139,26 @@ test("names the ticket the conversation mentions most, without asking Claude Cod
   expect(commands[0]).toMatch(/^rename ABC-202_\d{8}_\d{6}$/);
 });
 
+test("a test case id like P1-AP-03 is not a ticket, however often it comes up", async ($, on) => {
+  const clock = mock.clock(on);
+  const {commands} = engine(on, {
+    title: "AP-03_20261130_145328",
+    transcriptKeys: ["P1-AP-03", "P1-AP-03", "P1-AP-03", "ABC-202"],
+  });
+  await runCommand($, clock);
+  expect(commands[0]).toMatch(/^rename ABC-202_\d{8}_\d{6}$/);
+});
+
+test("a name typed with /rename beats the ticket the conversation names most", async ($, on) => {
+  const clock = mock.clock(on);
+  const {commands} = engine(on, {
+    title: "ABC-101",
+    transcriptKeys: ["ABC-202", "ABC-202"],
+  });
+  await runCommand($, clock);
+  expect(commands[0]).toMatch(/^rename ABC-101_\d{8}_\d{6}$/);
+});
+
 test("ignores a ticket key that only the injected instructions name", async ($, on) => {
   const clock = mock.clock(on);
   const {commands} = engine(on, {

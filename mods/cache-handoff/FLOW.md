@@ -2,7 +2,7 @@
 
 How the mod behaves across one idle gap on the main session, with `coldAction` at its default, `new`, and `warmHandoff` at its default, `off`. Times count from the end of the last turn and assume the 1h cache tier.
 
-Status: 0.7.0 is implemented in `hooks/register.ts`, with the transcript naming in `hooks/naming.ts`, and passes its mock tests. The Haiku handoff and the held prompt have not run live yet.
+Status: 0.7.1 is implemented in `hooks/register.ts`, with the transcript naming in `hooks/naming.ts`, and passes its mock tests. The Haiku handoff and the held prompt have not run live yet.
 
 Live checks:
 
@@ -23,8 +23,7 @@ Live checks:
                                      /clear  ->  new conversation
                                      /rename "<name>_YYYYMMDD_HHMMSS" (an unnamed one is first named by /rename)
                                      (a stamp from an earlier handoff is replaced, not stacked)
-                                     the held prompt goes back in the box
- [later]   you press Enter           prompt = <handoff> + resume line + your text, once
+                                     the held prompt is sent: <handoff> + resume line + your text, once
                                      only the system prompt, tools and handoff get cached;
                                      the old conversation stays whole for claude --resume
 ```
@@ -57,7 +56,7 @@ It uses `$.model.complete`, not `$.model.fork`, because a fork always runs on th
 
 ### Holding prompts while Haiku writes
 
-While the handoff is being written, `prompt.submit` answers every prompt from the person with `{drop}` and keeps its text. When Haiku is done, a typed prompt goes back to the box with `$.prompt.fill`, ahead of anything typed since; a relayed one (`asUser`, such as a phone bridge) is sent again with `$.prompt.submit`, carrying the handoff if there is one, since nobody is at the box to press Enter. Slash commands pass, so `/handoff`, `/clear` and `/exit` still work. A failing hook drops the prompt too while Haiku writes (its `.catch`), so no prompt ever reaches the old conversation in that window. Attachments are not kept, and the drop reason says so.
+While the handoff is being written, `prompt.submit` answers every prompt from the person with `{drop}` and keeps its text. When Haiku is done, each held prompt is sent again with `$.prompt.submit` (`asUser`), the first carrying the handoff if there is one, so one Enter is enough. Only under `coldAction` `notice` with a handoff stored does a typed prompt go back to the box with `$.prompt.fill`, ahead of anything typed since, so the person can pick `/handoff now` over the old conversation. Slash commands pass, so `/handoff`, `/clear` and `/exit` still work. A failing hook drops the prompt too while Haiku writes (its `.catch`), so no prompt ever reaches the old conversation in that window. Attachments are not kept, and the drop reason says so.
 
 Why drop and refill rather than wait inside `prompt.submit`: a hook's 10 second budget stops only while the hook's own `$` calls run (`HookBudget`). Awaiting a Haiku call that another hook started is the hook's own time, so a reply slower than 10 seconds would make the hook absent and let the prompt through to the old conversation. This was read from the types, not checked live. Dropping also keeps `/clear` out of a `prompt.submit` in progress, which has not been checked as safe either.
 
@@ -92,8 +91,8 @@ flowchart TD
     K -- off --> T
     K -- "new or notice" --> D[Drop and hold the prompt,<br/>Haiku writes the handoff]
     R["claude --resume: last reply<br/>one TTL old and 50k or more"] --> D
-    D -- "error or NO_HANDOFF" --> F[Prompt back, old conversation kept]
-    D -- "handoff, new" --> N["/clear, /rename,<br/>prompt back, Enter carries the handoff"]
+    D -- "error or NO_HANDOFF" --> F[Prompt sent, old conversation kept]
+    D -- "handoff, new" --> N["/clear, /rename,<br/>held prompt sent with the handoff"]
     D -- "handoff, notice" --> O[Reminder, prompt back,<br/>/handoff now opens it]
     N --> A
     F --> A
@@ -143,7 +142,7 @@ flowchart TD
 - The rebuild finds the compaction by the summary message Claude Code writes after it (`This session is being continued from a previous conversation...`), since the messages carry no boundary flag.
 - An `rg` output over 4 MiB is cut, so the newest reply may be missing from it; the resume check then does nothing.
 - On a resume, a prompt sent in the moment between `session.start` and the start of the Haiku call (while `rg` reads the last reply) is not held.
-- A held prompt comes back as text only. A relayed prompt sent again comes from cache-handoff, so the relaying plugin does not see it as its own.
+- A held prompt comes back as text only. A prompt sent again comes from cache-handoff, so a relaying plugin does not see it as its own.
 - A gap past the TTL that ended silently (sat out at [0m], a turn that never completed, or a turn not started by the person's prompt) gets one `$.ui.log` line with the reason at the next main turn's start, so the transcript shows why no handoff came.
 - Runs only while Claude Code stays open; timers stop on exit. A stored handoff nobody comes back for is dropped after 7 days.
 - With `warmHandoff` on: a prompt typed while the fork runs drops that handoff; if the 5m tier only shows in the transcript at [54m], the mod stops there, with no handoff and no reminder.

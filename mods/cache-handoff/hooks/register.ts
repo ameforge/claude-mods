@@ -486,15 +486,19 @@ const withPendingHandoff = async ($: EngineInterface, text: string) => {
   return carried;
 };
 
-// Prompts held while Haiku wrote: a typed one goes back to the box ahead of
-// any new draft, a relayed one (asUser) is sent again, since nobody is at the
-// box to press Enter.
-const returnHeldPrompts = async ($: EngineInterface) => {
+// Prompts held while Haiku wrote are sent again, so one Enter is enough. Only
+// with a handoff offered (notice) does a typed one go back to the box, so the
+// person can pick /handoff now over the old conversation.
+const returnHeldPrompts = async (
+  $: EngineInterface,
+  isHandoffOffered: boolean,
+) => {
   const held = idle.heldPrompts;
   idle.heldPrompts = [];
+  const toBox = isHandoffOffered ? held.filter((p) => !p.isRelayed) : [];
   // The mod's own submit skips its own prompt.submit hook, so it carries the
   // handoff here.
-  for (const prompt of held.filter((p) => p.isRelayed))
+  for (const prompt of held.filter((p) => !toBox.includes(p)))
     void $.prompt
       .submit({asUser: true, text: await withPendingHandoff($, prompt.text)})
       .catch((error) =>
@@ -502,10 +506,7 @@ const returnHeldPrompts = async ($: EngineInterface) => {
           `cache-handoff: could not send the held prompt again: ${errorText(error)}`,
         ),
       );
-  const typed = held
-    .filter((p) => !p.isRelayed)
-    .map((p) => p.text)
-    .join("\n\n");
+  const typed = toBox.map((p) => p.text).join("\n\n");
   if (typed === "") return;
   const box = await $.prompt.read();
   if (box.text.includes(typed)) return;
@@ -521,6 +522,7 @@ const returnHeldPrompts = async ($: EngineInterface) => {
 const buildHandoff = async ($: EngineInterface, key: string, now: number) => {
   idle.isRebuilding = true;
   const turnStarts = idle.turnStarts;
+  let isOffered = false;
   try {
     const transcript = filteredTranscript(await $.session.messages());
     if (transcript === "") {
@@ -579,9 +581,10 @@ const buildHandoff = async ($: EngineInterface, key: string, now: number) => {
       }
     }
     offerStored($, stored);
+    isOffered = true;
   } finally {
     idle.isRebuilding = false;
-    await returnHeldPrompts($);
+    await returnHeldPrompts($, isOffered);
   }
 };
 

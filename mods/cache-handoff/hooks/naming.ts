@@ -41,20 +41,21 @@ const transcriptRows = async (io: TranscriptIo, pattern: string) => {
   }
 };
 
-// The name /rename last gave this session; /rename writes it to the
-// transcript as a custom-title row, anywhere in the file.
-const sessionTitle = async (io: TranscriptIo) => {
-  try {
-    const rows = (await transcriptRows(io, '"type":"custom-title"')).filter(
-      (row) => row.trim() !== "",
-    );
-    const title = JSON.parse(rows[rows.length - 1] ?? "").customTitle;
-    return typeof title === "string" && title.trim() !== ""
-      ? title.trim()
-      : undefined;
-  } catch {
-    return undefined;
+// The names /rename gave this session, oldest first; /rename writes each to
+// the transcript as a custom-title row, anywhere in the file.
+const sessionTitles = async (io: TranscriptIo) => {
+  const titles: string[] = [];
+  for (const row of await transcriptRows(io, '"type":"custom-title"')) {
+    try {
+      const title = JSON.parse(row).customTitle;
+      if (typeof title === "string" && title.trim() !== "") {
+        titles.push(title.trim());
+      }
+    } catch {
+      // not a row
+    }
   }
+  return titles;
 };
 
 // Appended to the title: YYYYMMDD_HHMMSS, no spaces.
@@ -77,8 +78,9 @@ const baseTitle = (title: string) => {
 
 // A ticket key in the name ("app-ticket-abc-101") becomes the whole base,
 // upper-cased: ABC-101.
+// A Jira number never starts with 0, so a test case id like AP-03 is not one.
 // shortcut: any word-dash-number counts (utf-8 too), tighten if a name trips it.
-const TICKET_KEY = /(?<![a-z0-9])[a-z][a-z0-9]+-\d+(?!\d)/i;
+const TICKET_KEY = /(?<![a-z0-9])[a-z][a-z0-9]+-[1-9]\d*(?!\d)/i;
 
 export const stampedTitle = (title: string, ms: number) => {
   const base = baseTitle(title);
@@ -89,7 +91,7 @@ export const stampedTitle = (title: string, ms: number) => {
 // Upper-case KEY-123 shapes that are standards, not Jira tickets.
 const NOT_TICKET = /^(?:CVE|HTTP|ISO|RFC|SHA|TLS|UTF)-/;
 
-const KEY = /[A-Z][A-Z0-9]+-[0-9]+/g;
+const KEY = /[A-Z][A-Z0-9]+-[1-9][0-9]*/g;
 
 // The message of a transcript row that is the conversation itself: prompts,
 // replies and tool results. Injected rows (CLAUDE.md attachments, request
@@ -136,16 +138,20 @@ const transcriptTicket = async (io: TranscriptIo) => {
   }
 };
 
-// The name to stamp: the ticket the conversation names, else the session's
-// name; /rename with no name lets Claude Code pick one when it has neither.
+// The name to stamp: the last name typed with /rename, which carries no stamp,
+// else the ticket the conversation names, else the session's stamped name;
+// /rename with no name lets Claude Code pick one when it has none of these.
+// shortcut: a name Claude Code picked looks typed too, so it also beats a later ticket.
 export const nameSession = async (io: TranscriptIo) => {
+  const titles = await sessionTitles(io);
+  const typed = titles.findLast((title) => baseTitle(title) === title);
+  if (typed !== undefined) return typed;
   const ticket = await transcriptTicket(io);
   if (ticket !== undefined) return ticket;
-  const title = await sessionTitle(io);
-  if (title !== undefined) return title;
+  if (titles.length > 0) return titles[titles.length - 1];
   try {
     await io.rename();
-    return await sessionTitle(io);
+    return (await sessionTitles(io)).at(-1);
   } catch (error) {
     io.log(`could not name the conversation: ${errorText(error)}`);
     return undefined;

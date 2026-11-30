@@ -754,7 +754,7 @@ test(
   async ($, on) => {
     const clock = mock.clock(on);
     const {commands} = engine(on, cacheWrite("1h"), {
-      title: "block-company-login-decision",
+      title: "block-company-login-decision_20261015_150400",
       transcriptKeys: ["ABC-202"],
     });
     await oneTurn($);
@@ -764,12 +764,14 @@ test(
   },
 );
 
-// The ticket rules /rename-jira-stamp shares: the key named most, the first on a
-// tie, with standards, injected instructions and the git branch skipped.
+// The naming rules /rename-jira-stamp shares: a name typed with /rename, else
+// the key named most, the first on a tie, with standards, test case ids,
+// injected instructions and the git branch skipped.
 const ticketCases: [string, EngineOptions, RegExp][] = [
   [
     "the key mentioned most",
     {
+      title: "",
       transcriptKeys: [
         "ABC-404",
         "ABC-202",
@@ -788,8 +790,18 @@ const ticketCases: [string, EngineOptions, RegExp][] = [
   ],
   [
     "the conversation's key over the git branch's",
-    {gitBranch: "fix/ABC-606", transcriptKeys: ["ABC-707"]},
+    {gitBranch: "fix/ABC-606", title: "", transcriptKeys: ["ABC-707"]},
     /^rename ABC-707_\d{8}_\d{6}$/,
+  ],
+  [
+    "the ticket over a test case id like P1-AP-03",
+    {title: "", transcriptKeys: ["P1-AP-03", "P1-AP-03", "ABC-202"]},
+    /^rename ABC-202_\d{8}_\d{6}$/,
+  ],
+  [
+    "the name typed with /rename over the ticket",
+    {title: "ABC-101", transcriptKeys: ["ABC-202", "ABC-202"]},
+    /^rename ABC-101_\d{8}_\d{6}$/,
   ],
 ];
 for (const [name, options, expected] of ticketCases) {
@@ -1065,7 +1077,7 @@ test("forks no handoff at 54 minutes by default and does nothing at cold", async
   expect(statuses.length).toBe(0);
 });
 
-test("the first prompt after a cold gap is held while Haiku writes the handoff, then comes back in the new conversation", async ($, on) => {
+test("the first prompt after a cold gap is held while Haiku writes the handoff, then sent in the new conversation", async ($, on) => {
   const clock = mock.clock(on);
   const {box, completions, commands, prompts, statuses} = engine(
     on,
@@ -1081,12 +1093,29 @@ test("the first prompt after a cold gap is held while Haiku writes the handoff, 
   expect(completions.length).toBe(1);
   expect(statuses[0]).toContain("building a handoff from the transcript");
   expect(commands[0]).toBe("clear");
-  expect(box.text).toBe("go on");
-
-  await $.prompt.submit(typedPrompt(box.text));
+  expect(box.text).toBe("");
+  expect(prompts.length).toBe(1);
   expect(prompts[0]).toContain("rebuilt body");
   expect(prompts[0]).toEndWith("go on");
 });
+
+test(
+  "with coldAction notice a held prompt goes back to the box",
+  {options: {coldAction: "notice"}},
+  async ($, on) => {
+    const clock = mock.clock(on);
+    const {box, commands, prompts} = engine(on, cacheWrite("1h"), {
+      messages: resumed,
+    });
+    await oneTurn($);
+    await clock.advance(61 * MINUTE);
+    await $.prompt.submit(typedPrompt("go on"));
+    await clock.advance(1);
+    expect(commands.length).toBe(0);
+    expect(prompts.length).toBe(0);
+    expect(box.text).toBe("go on");
+  },
+);
 
 const passingGaps: [string, number, number][] = [
   ["a warm gap", 30 * MINUTE, 120_000],
@@ -1125,9 +1154,9 @@ test(
 );
 
 for (const reply of ["api-error", {text: "NO_HANDOFF"}] as const) {
-  test(`a held prompt comes back to the old conversation when Haiku gives ${reply === "api-error" ? "an API error" : "NO_HANDOFF"}`, async ($, on) => {
+  test(`a held prompt is sent to the old conversation when Haiku gives ${reply === "api-error" ? "an API error" : "NO_HANDOFF"}`, async ($, on) => {
     const clock = mock.clock(on);
-    const {box, completions, commands, prompts} = engine(on, cacheWrite("1h"), {
+    const {completions, commands, prompts} = engine(on, cacheWrite("1h"), {
       completeReply: reply,
       messages: resumed,
     });
@@ -1136,9 +1165,6 @@ for (const reply of ["api-error", {text: "NO_HANDOFF"}] as const) {
     await $.prompt.submit(typedPrompt("go on"));
     await clock.advance(1);
     expect(commands.length).toBe(0);
-    expect(box.text).toBe("go on");
-
-    await $.prompt.submit(typedPrompt(box.text));
     expect(prompts).toEqual(["go on"]);
     expect(completions.length).toBe(1);
   });
@@ -1172,8 +1198,9 @@ test("prompts sent while a resume's handoff is written are held, slash commands 
   answer();
   await clock.advance(1);
   expect(commands[0]).toBe("clear");
-  expect(box.text).toBe("first");
-  // Nobody is at the box for a relayed prompt, so it is sent again.
+  expect(box.text).toBe("");
+  // Sent again in the order held, the first carrying the handoff.
   expect(prompts[1]).toContain("rebuilt body");
-  expect(prompts[1]).toEndWith("from the phone");
+  expect(prompts[1]).toEndWith("first");
+  expect(prompts[2]).toBe("from the phone");
 });
