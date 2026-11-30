@@ -1,5 +1,12 @@
-import type {On} from "claude-code";
-import {expect, mock, type TestBody, test} from "claude-code/testing";
+import type {On, SessionMessage} from "claude-code";
+import {
+  expect,
+  mock,
+  type Plugin,
+  type TestBody,
+  type TestOptions,
+  test,
+} from "claude-code/testing";
 
 const MINUTE = 60_000;
 // How the person typing a slash command reaches command.run.
@@ -10,16 +17,49 @@ const typed = {
 
 type EngineOptions = {
   title?: string;
+  // Ticket keys in the conversation's own rows, in order.
+  transcriptKeys?: string[];
+  // Ticket keys only in injected rows, such as a CLAUDE.md attachment.
+  instructionKeys?: string[];
+  // The git branch every conversation row records as metadata.
+  gitBranch?: string;
   isCommandRefused?: boolean;
   refusedCommand?: string;
   // A command name another plugin already owns.
   takenName?: string;
   contextTokens?: number;
   forkText?: string;
+  // Cache tokens each fork reads; 0 leaves the cold time where it was.
+  forkCacheRead?: number;
   stored?: Record<string, unknown>;
   env?: Record<string, string>;
+  // The only path rg finds the transcript at, when set.
+  transcriptAt?: string;
   // Runs while the fork is answering, as a person typing meanwhile.
   duringFork?: () => Promise<void>;
+  // What $.session.messages() holds, as a resumed session loaded it.
+  messages?: SessionMessage[];
+  // Haiku's reply to $.model.complete: its text, a reason it gave none, or a
+  // rejection.
+  completeReply?: {text: string} | "api-error" | "reject";
+  // Haiku answers once this settles.
+  completeGate?: Promise<void>;
+};
+
+// rg over `transcript` as the mod runs it: the rows matching `-e`, or with
+// `-n -o` each match as `<row>:<match>`.
+const rg = (argv: readonly string[], transcript: string) => {
+  const pattern = new RegExp(String(argv[argv.indexOf("-e") + 1]), "g");
+  return transcript
+    .split("\n")
+    .flatMap((row, i) =>
+      argv.includes("-o")
+        ? [...row.matchAll(pattern)].map(([match]) => `${i + 1}:${match}`)
+        : row.match(pattern)
+          ? [row]
+          : [],
+    )
+    .join("\n");
 };
 
 // The engine beneath the mod: one session titled `title`, a transcript tail of
@@ -44,6 +84,8 @@ const engine = (
   const notices: string[] = [];
   // /clear opens a new conversation under a new id.
   let sessionId = "session-1";
+  // /rename with no name stands in for the name Claude Code would pick.
+  let currentTitle = title;
   on("session.append", (_$, e, next) => {
     notices.push(
       e.message.content
@@ -64,6 +106,7 @@ const engine = (
       throw new Error("refused");
     commands.push([e.command, e.args].filter(Boolean).join(" "));
     if (e.command === "clear") sessionId = "session-2";
+    if (e.command === "rename" && !e.args) currentTitle = "Picked name";
     return {text: ""};
   });
   on("command.register", (_$, e) => {
@@ -71,7 +114,8 @@ const engine = (
     return {value: {command: e.name}};
   });
   on("session.id", () => ({value: sessionId}));
-  on("session.cwd", () => ({value: "D:/ws/demo"}));
+  on("session.cwd", () => ({value: "D:/ws/demo/.wt/ABC-1"}));
+  on("session.root", () => ({value: "D:/ws/demo"}));
   on("session.usage", () => ({
     value: {
       context: {tokens: contextTokens, window: 1_000_000},
@@ -91,19 +135,41 @@ const engine = (
   });
   on("store.keys", () => ({value: [...store.keys()]}));
   on("process.run", (_$, e) => {
-    const stdout =
-      e.argv[0] === "grep"
-        ? JSON.stringify({customTitle: title, type: "custom-title"})
-        : typeof tail === "string"
-          ? tail
-          : tail();
+    if (
+      options.transcriptAt !== undefined &&
+      e.argv[e.argv.length - 1] !== options.transcriptAt
+    ) {
+      return {
+        value: {
+          exitCode: 2,
+          isStderrTruncated: false,
+          isStdoutTruncated: false,
+          stderr: "no such file",
+          stdout: "",
+        },
+      };
+    }
+    const transcript = [
+      ...(options.transcriptKeys ?? []).map((key) =>
+        JSON.stringify({
+          gitBranch: options.gitBranch,
+          message: {content: key},
+          type: "user",
+        }),
+      ),
+      ...(options.instructionKeys ?? []).map((key) =>
+        JSON.stringify({content: key, type: "attachment"}),
+      ),
+      JSON.stringify({customTitle: currentTitle, type: "custom-title"}),
+      typeof tail === "string" ? tail : tail(),
+    ].join("\n");
     return {
       value: {
         exitCode: 0,
         isStderrTruncated: false,
         isStdoutTruncated: false,
         stderr: "",
-        stdout,
+        stdout: rg(e.argv, transcript),
       },
     };
   });
@@ -119,11 +185,39 @@ const engine = (
         text: forkText,
         usage: {
           cache_creation_input_tokens: 0,
-          cache_read_input_tokens: 0,
+          cache_read_input_tokens: options.forkCacheRead ?? 0,
           input_tokens: 0,
           output_tokens: 0,
         },
       },
+    };
+  });
+  on("session.messages", () => ({
+    value: options.messages ?? [],
+  }));
+  const completions: {model: string; prompt: string}[] = [];
+  on("model.complete", async (_$, e) => {
+    completions.push({model: e.model, prompt: e.prompt});
+    await options.completeGate;
+    const reply = options.completeReply ?? {text: "rebuilt body"};
+    if (reply === "reject") throw new Error("model blocked");
+    const usage = {
+      cache_creation_input_tokens: 0,
+      cache_read_input_tokens: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+    };
+    return {
+      value:
+        typeof reply !== "string"
+          ? {isAnswered: true as const, text: reply.text, usage}
+          : {
+              error: "invalid_request" as const,
+              isAnswered: false as const,
+              reason: reply,
+              status: 400,
+              usage,
+            },
     };
   });
   on("ui.status", (_$, e) => {
@@ -131,8 +225,29 @@ const engine = (
     return {value: undefined};
   });
   on("ui.toast", () => ({value: undefined}));
-  on("ui.log", () => ({value: undefined}));
-  return {commands, forks, notices, prompts, statuses, store};
+  const logs: string[] = [];
+  on("ui.log", (_$, e) => {
+    logs.push(e.text);
+    return {value: undefined};
+  });
+  // The prompt box, as $.prompt.fill leaves it.
+  const box = {text: ""};
+  on("prompt.read", () => ({value: {cursor: 0, text: box.text}}));
+  on("prompt.fill", (_$, e) => {
+    box.text = e.text;
+    return {isFilled: true};
+  });
+  return {
+    box,
+    commands,
+    completions,
+    forks,
+    logs,
+    notices,
+    prompts,
+    statuses,
+    store,
+  };
 };
 
 const cacheWrite = (tier: "1h" | "5m") => {
@@ -148,6 +263,12 @@ const cacheWrite = (tier: "1h" | "5m") => {
     type: "assistant",
   });
 };
+
+// The tests of the [54m] handoff fork, off by default since 0.7.0.
+const warm = (extra: TestOptions = {}): TestOptions => ({
+  ...extra,
+  options: {warmHandoff: "on", ...extra.options},
+});
 
 const oneTurn = async ($: Parameters<TestBody>[0]) => {
   await $.session.start({
@@ -165,58 +286,106 @@ const oneTurn = async ($: Parameters<TestBody>[0]) => {
   });
 };
 
-test("writes the handoff, then opens a new named conversation once the refreshed cache is cold", async ($, on) => {
-  const clock = mock.clock(on);
-  const {store, commands, prompts, notices} = engine(on, cacheWrite("1h"));
-  await oneTurn($);
+test(
+  "writes the handoff, then opens a new named conversation once the refreshed cache is cold",
+  warm(),
+  async ($, on) => {
+    const clock = mock.clock(on);
+    const {store, commands, prompts, notices} = engine(on, cacheWrite("1h"));
+    await oneTurn($);
 
-  await clock.advance(53 * MINUTE);
-  expect(store.size).toBe(0);
+    await clock.advance(53 * MINUTE);
+    expect(store.size).toBe(0);
 
-  await clock.advance(2 * MINUTE);
-  expect(store.size).toBe(1);
-  expect(JSON.stringify(store.get("handoff:session-1"))).toContain(
-    "handoff body",
-  );
+    await clock.advance(2 * MINUTE);
+    expect(store.size).toBe(1);
+    expect(JSON.stringify(store.get("handoff:session-1"))).toContain(
+      "handoff body",
+    );
 
-  // The fork at 54 minutes kept the cache warm until 114.
-  await clock.advance(58 * MINUTE);
-  expect(commands.length).toBe(0);
+    // The fork at 54 minutes kept the cache warm until 114.
+    await clock.advance(58 * MINUTE);
+    expect(commands.length).toBe(0);
 
-  await clock.advance(2 * MINUTE);
-  expect(commands[0]).toBe("clear");
-  expect(commands[1]).toMatch(/^rename My work_\d{8}_\d{6}$/);
-  // The person sees the handoff on the cleared screen before typing.
-  expect(notices.length).toBe(1);
-  expect(notices[0]).toContain("handoff body");
-  expect(notices[0]).toContain("claude --resume session-1");
-  // Kept under the new conversation's id, so a restart before the first
-  // prompt still finds it.
-  expect([...store.keys()]).toEqual(["handoff:session-2"]);
-  expect(store.get("handoff:session-2")).toMatchObject({
-    fromSessionId: "session-1",
-  });
+    await clock.advance(2 * MINUTE);
+    expect(commands[0]).toBe("clear");
+    expect(commands[1]).toMatch(/^rename My work_\d{8}_\d{6}$/);
+    // The person sees the handoff on the cleared screen before typing.
+    expect(notices.length).toBe(1);
+    expect(notices[0]).toContain("handoff body");
+    expect(notices[0]).toContain("claude --resume session-1");
+    // Kept under the new conversation's id, so a restart before the first
+    // prompt still finds it.
+    expect([...store.keys()]).toEqual(["handoff:session-2"]);
+    expect(store.get("handoff:session-2")).toMatchObject({
+      fromSessionId: "session-1",
+    });
 
-  await clock.advance(3 * 60 * MINUTE);
-  expect(commands.length).toBe(2);
+    await clock.advance(3 * 60 * MINUTE);
+    expect(commands.length).toBe(2);
 
-  await $.prompt.submit({
-    origin: {kind: "composer"},
-    text: "carry on",
-    wait: false,
-  });
-  expect(prompts[0]).toContain("handoff body");
-  expect(prompts[0]).toContain("claude --resume session-1");
-  expect(prompts[0]).toEndWith("carry on");
-  expect(store.size).toBe(0);
+    await $.prompt.submit({
+      origin: {kind: "plugin", name: "notifier"},
+      text: "a notice",
+      wait: false,
+    });
+    expect(prompts[0]).toBe("a notice");
+    expect(store.size).toBe(1);
 
-  await $.prompt.submit({
-    origin: {kind: "composer"},
-    text: "and then",
-    wait: false,
-  });
-  expect(prompts[1]).toBe("and then");
-});
+    // A phone bridge relays the person's own words with asUser.
+    await $.prompt.submit({
+      origin: {asUser: true, kind: "plugin", name: "orregram"},
+      text: "carry on",
+      wait: false,
+    });
+    expect(prompts[1]).toContain("handoff body");
+    expect(prompts[1]).toContain("claude --resume session-1");
+    expect(prompts[1]).toEndWith("carry on");
+    expect(store.size).toBe(0);
+
+    await $.prompt.submit({
+      origin: {kind: "composer"},
+      text: "and then",
+      wait: false,
+    });
+    expect(prompts[2]).toBe("and then");
+  },
+);
+
+// Stands in for cache-keepalive: one refresh fork 55 minutes after a turn.
+const keepalive: Plugin = {
+  name: "keepalive-stub",
+  register(on) {
+    on("turn.complete", ($, e, next) => {
+      const timer = $.clock.every(55 * 60_000, () => {
+        timer.cancel();
+        void $.model.fork({prompt: "Keep-alive ping"});
+      });
+      return next(e);
+    });
+  },
+};
+
+test(
+  "a fork another plugin makes at 55 minutes moves the cold time to 115",
+  warm({plugins: [keepalive]}),
+  async ($, on) => {
+    const clock = mock.clock(on);
+    const {commands, forks, store} = engine(on, cacheWrite("1h"), {
+      forkCacheRead: 90_000,
+    });
+    await oneTurn($);
+    await clock.advance(55 * MINUTE);
+    expect(store.size).toBe(1);
+    expect(forks.length).toBe(2);
+
+    await clock.advance(59 * MINUTE + 30_000);
+    expect(commands.length).toBe(0);
+
+    await clock.advance(MINUTE);
+    expect(commands[0]).toBe("clear");
+  },
+);
 
 // A conversation handed off again keeps one stamp, whatever earlier
 // handoffs left on its title.
@@ -225,27 +394,37 @@ for (const title of [
   "ABC-303_2026-10-15 13:04",
   "ABC-303_20261015_150400_20261015_170400",
 ]) {
-  test(`replaces the stamp on "${title}" instead of adding another`, async ($, on) => {
-    const clock = mock.clock(on);
-    const {commands} = engine(on, cacheWrite("1h"), {title});
-    await oneTurn($);
-    await clock.advance(2 * 60 * MINUTE);
-    expect(commands[1]).toMatch(/^rename ABC-303_\d{8}_\d{6}$/);
-  });
+  test(
+    `replaces the stamp on "${title}" instead of adding another`,
+    warm(),
+    async ($, on) => {
+      const clock = mock.clock(on);
+      const {commands} = engine(on, cacheWrite("1h"), {title});
+      await oneTurn($);
+      await clock.advance(2 * 60 * MINUTE);
+      expect(commands[1]).toMatch(/^rename ABC-303_\d{8}_\d{6}$/);
+    },
+  );
 }
 
-test("leaves an unnamed conversation unnamed", async ($, on) => {
-  const clock = mock.clock(on);
-  const {commands} = engine(on, cacheWrite("1h"), {title: ""});
-  await oneTurn($);
+test(
+  "lets Claude Code name an unnamed conversation before the clear",
+  warm(),
+  async ($, on) => {
+    const clock = mock.clock(on);
+    const {commands} = engine(on, cacheWrite("1h"), {title: ""});
+    await oneTurn($);
 
-  await clock.advance(2 * 60 * MINUTE);
-  expect(commands).toEqual(["clear"]);
-});
+    await clock.advance(2 * 60 * MINUTE);
+    expect(commands[0]).toBe("rename");
+    expect(commands[1]).toBe("clear");
+    expect(commands[2]).toMatch(/^rename Picked name_\d{8}_\d{6}$/);
+  },
+);
 
-test("sits out a conversation under 50k tokens", async ($, on) => {
+test("sits out a conversation under 50k tokens", warm(), async ($, on) => {
   const clock = mock.clock(on);
-  const {forks, statuses, commands} = engine(on, cacheWrite("1h"), {
+  const {forks, statuses, commands, logs} = engine(on, cacheWrite("1h"), {
     contextTokens: 20_000,
   });
   await oneTurn($);
@@ -254,130 +433,232 @@ test("sits out a conversation under 50k tokens", async ($, on) => {
   expect(forks.length).toBe(0);
   expect(commands.length).toBe(0);
   expect(statuses.length).toBe(0);
-});
 
-test("keeps nothing and does nothing at cold when the work is finished", async ($, on) => {
-  const clock = mock.clock(on);
-  const {forks, store, statuses, commands} = engine(on, cacheWrite("1h"), {
-    forkText: "NO_HANDOFF",
-  });
-  await oneTurn($);
-
-  await clock.advance(3 * 60 * MINUTE);
-  expect(forks.length).toBe(1);
-  expect(store.size).toBe(0);
-  expect(commands.length).toBe(0);
-  expect(statuses.length).toBe(0);
-});
-
-test("pins the notice when the new conversation is refused", async ($, on) => {
-  const clock = mock.clock(on);
-  const {statuses} = engine(on, cacheWrite("1h"), {isCommandRefused: true});
-  await oneTurn($);
-
-  await clock.advance(2 * 60 * MINUTE);
-  expect(statuses.length).toBe(1);
-  expect(statuses[0]).toContain("/handoff now");
-});
-
-test("a refused rename leaves the new conversation unnamed and still carries the handoff", async ($, on) => {
-  const clock = mock.clock(on);
-  const {statuses, commands, prompts} = engine(on, cacheWrite("1h"), {
-    refusedCommand: "rename",
-  });
-  await oneTurn($);
-
-  await clock.advance(2 * 60 * MINUTE);
-  expect(commands).toEqual(["clear"]);
-  expect(statuses[0]).toContain("Continued from the handoff");
-
-  await $.prompt.submit({
-    origin: {kind: "composer"},
-    text: "carry on",
-    wait: false,
-  });
-  expect(prompts[0]).toContain("handoff body");
-});
-
-test("does nothing at all on the 5 minute cache tier", async ($, on) => {
-  const clock = mock.clock(on);
-  const {store, statuses, commands, forks} = engine(on, cacheWrite("5m"));
-  await oneTurn($);
-
-  await clock.advance(2 * 60 * MINUTE);
-  expect(forks.length).toBe(0);
-  expect(store.size).toBe(0);
-  expect(commands.length).toBe(0);
-  expect(statuses.length).toBe(0);
-});
-
-test("a 5 minute tier seen only at the handoff mark ends the gap quietly", async ($, on) => {
-  const clock = mock.clock(on);
-  // The turn's cache write reaches the transcript only after its end.
-  let tail = "";
-  const {store, statuses, commands, forks} = engine(on, () => tail);
-  await oneTurn($);
-  tail = cacheWrite("5m");
-
-  await clock.advance(2 * 60 * MINUTE);
-  expect(forks.length).toBe(0);
-  expect(store.size).toBe(0);
-  expect(commands.length).toBe(0);
-  expect(statuses.length).toBe(0);
-});
-
-test("a machine that slept past cold writes no handoff and shows the notice", async ($, on) => {
-  const clock = mock.clock(on);
-  // A 15s cache under the 30s poll: the first poll after the turn is already
-  // past cold, as the first one after a suspended laptop wakes is.
-  const env = {CACHE_HANDOFF_LEAD_MIN: "0.2", CACHE_HANDOFF_TTL_MIN: "0.25"};
-  const {store, statuses, commands, forks} = engine(on, cacheWrite("1h"), {
-    env,
-  });
-  await oneTurn($);
-
-  await clock.advance(MINUTE);
-  expect(forks.length).toBe(0);
-  expect(store.size).toBe(0);
-  expect(commands.length).toBe(0);
-  expect(statuses[0]).toContain("/clear first");
-});
-
-test("a prompt typed while the handoff forks keeps no handoff and clears nothing", async ($, on) => {
-  const clock = mock.clock(on);
-  const {store, statuses, commands, forks} = engine(on, cacheWrite("1h"), {
-    duringFork: async () => {
-      await $.prompt.submit({
-        origin: {kind: "composer"},
-        text: "back already",
-        wait: false,
-      });
-    },
-  });
-  await oneTurn($);
-
-  await clock.advance(2 * 60 * MINUTE);
-  expect(forks.length).toBe(1);
-  expect(store.size).toBe(0);
-  expect(commands.length).toBe(0);
-  expect(statuses.length).toBe(0);
-});
-
-test("a prompt in the old conversation drops its stored handoff", async ($, on) => {
-  const clock = mock.clock(on);
-  const {store} = engine(on, cacheWrite("1h"));
-  await oneTurn($);
-
-  await clock.advance(60 * MINUTE);
-  expect(store.size).toBe(1);
-
-  await $.turn.start({text: "back before cold", turnId: "t2"});
-  expect(store.size).toBe(0);
+  // Back after the cache went cold: the transcript says why nothing happened.
+  await $.turn.start({text: "again", turnId: "t2"});
+  expect(logs).toEqual([
+    "cache-handoff: 180 minute idle gap, no handoff: context 20k tokens, under 50k",
+  ]);
 });
 
 test(
+  "names a turn that never completed when a later turn starts after the TTL",
+  warm(),
+  async ($, on) => {
+    const clock = mock.clock(on);
+    const {forks, logs} = engine(on, cacheWrite("1h"));
+    await oneTurn($);
+    await $.turn.start({text: "long job", turnId: "t2"});
+
+    await clock.advance(2 * 60 * MINUTE);
+    expect(forks.length).toBe(0);
+
+    await $.turn.start({text: "again", turnId: "t3"});
+    expect(logs).toEqual([
+      "cache-handoff: 120 minute idle gap, no handoff: the previous turn never completed",
+    ]);
+  },
+);
+
+test(
+  "logs no idle gap when the person is back before the TTL",
+  warm(),
+  async ($, on) => {
+    const clock = mock.clock(on);
+    const {logs} = engine(on, cacheWrite("1h"), {contextTokens: 20_000});
+    await oneTurn($);
+
+    await clock.advance(30 * MINUTE);
+    await $.turn.start({text: "again", turnId: "t2"});
+    expect(logs).toEqual([]);
+  },
+);
+
+test(
+  "keeps nothing and does nothing at cold when the work is finished",
+  warm(),
+  async ($, on) => {
+    const clock = mock.clock(on);
+    const {forks, store, statuses, commands} = engine(on, cacheWrite("1h"), {
+      forkText: "NO_HANDOFF",
+    });
+    await oneTurn($);
+
+    await clock.advance(3 * 60 * MINUTE);
+    expect(forks.length).toBe(1);
+    expect(store.size).toBe(0);
+    expect(commands.length).toBe(0);
+    expect(statuses.length).toBe(0);
+  },
+);
+
+test(
+  "pins the notice when the new conversation is refused",
+  warm(),
+  async ($, on) => {
+    const clock = mock.clock(on);
+    const {statuses} = engine(on, cacheWrite("1h"), {isCommandRefused: true});
+    await oneTurn($);
+
+    await clock.advance(2 * 60 * MINUTE);
+    expect(statuses.length).toBe(1);
+    expect(statuses[0]).toContain("/handoff now");
+  },
+);
+
+test(
+  "a refused rename leaves the new conversation unnamed and still carries the handoff",
+  warm(),
+  async ($, on) => {
+    const clock = mock.clock(on);
+    const {statuses, commands, prompts} = engine(on, cacheWrite("1h"), {
+      refusedCommand: "rename",
+    });
+    await oneTurn($);
+
+    await clock.advance(2 * 60 * MINUTE);
+    expect(commands).toEqual(["clear"]);
+    expect(statuses[0]).toContain("Continued from the handoff");
+
+    await $.prompt.submit({
+      origin: {kind: "composer"},
+      text: "carry on",
+      wait: false,
+    });
+    expect(prompts[0]).toContain("handoff body");
+  },
+);
+
+test(
+  "does nothing at all on the 5 minute cache tier",
+  warm(),
+  async ($, on) => {
+    const clock = mock.clock(on);
+    const {store, statuses, commands, forks} = engine(on, cacheWrite("5m"));
+    await oneTurn($);
+
+    await clock.advance(2 * 60 * MINUTE);
+    expect(forks.length).toBe(0);
+    expect(store.size).toBe(0);
+    expect(commands.length).toBe(0);
+    expect(statuses.length).toBe(0);
+  },
+);
+
+test(
+  "reads the cache tier from the transcript under CLAUDE_CONFIG_DIR",
+  warm(),
+  async ($, on) => {
+    const clock = mock.clock(on);
+    const {forks} = engine(on, cacheWrite("5m"), {
+      env: {CLAUDE_CONFIG_DIR: "C:/cfg", USERPROFILE: "C:/Users/me"},
+      transcriptAt: "C:/cfg/projects/D--ws-demo/session-1.jsonl",
+    });
+    await oneTurn($);
+
+    await clock.advance(2 * 60 * MINUTE);
+    expect(forks.length).toBe(0);
+  },
+);
+
+test(
+  "a subagent's newer 1h write does not hide the main thread's 5m tier",
+  warm(),
+  async ($, on) => {
+    const clock = mock.clock(on);
+    const sidechain = cacheWrite("1h").replace("{", '{"isSidechain":true,');
+    const {forks, statuses} = engine(on, `${cacheWrite("5m")}\n${sidechain}`);
+    await oneTurn($);
+
+    await clock.advance(2 * 60 * MINUTE);
+    expect(forks.length).toBe(0);
+    expect(statuses.length).toBe(0);
+  },
+);
+
+test(
+  "a 5 minute tier seen only at the handoff mark ends the gap quietly",
+  warm(),
+  async ($, on) => {
+    const clock = mock.clock(on);
+    // The turn's cache write reaches the transcript only after its end.
+    let tail = "";
+    const {store, statuses, commands, forks} = engine(on, () => tail);
+    await oneTurn($);
+    tail = cacheWrite("5m");
+
+    await clock.advance(2 * 60 * MINUTE);
+    expect(forks.length).toBe(0);
+    expect(store.size).toBe(0);
+    expect(commands.length).toBe(0);
+    expect(statuses.length).toBe(0);
+  },
+);
+
+test(
+  "a machine that slept past cold writes no handoff and shows the notice",
+  warm(),
+  async ($, on) => {
+    const clock = mock.clock(on);
+    // A 15s cache under the 30s poll: the first poll after the turn is already
+    // past cold, as the first one after a suspended laptop wakes is.
+    const env = {CACHE_HANDOFF_LEAD_MIN: "0.2", CACHE_HANDOFF_TTL_MIN: "0.25"};
+    const {store, statuses, commands, forks} = engine(on, cacheWrite("1h"), {
+      env,
+    });
+    await oneTurn($);
+
+    await clock.advance(MINUTE);
+    expect(forks.length).toBe(0);
+    expect(store.size).toBe(0);
+    expect(commands.length).toBe(0);
+    expect(statuses[0]).toContain("/clear first");
+  },
+);
+
+test(
+  "a prompt typed while the handoff forks keeps no handoff and clears nothing",
+  warm(),
+  async ($, on) => {
+    const clock = mock.clock(on);
+    const {store, statuses, commands, forks} = engine(on, cacheWrite("1h"), {
+      duringFork: async () => {
+        await $.prompt.submit({
+          origin: {kind: "composer"},
+          text: "back already",
+          wait: false,
+        });
+      },
+    });
+    await oneTurn($);
+
+    await clock.advance(2 * 60 * MINUTE);
+    expect(forks.length).toBe(1);
+    expect(store.size).toBe(0);
+    expect(commands.length).toBe(0);
+    expect(statuses.length).toBe(0);
+  },
+);
+
+test(
+  "a prompt in the old conversation drops its stored handoff",
+  warm(),
+  async ($, on) => {
+    const clock = mock.clock(on);
+    const {store} = engine(on, cacheWrite("1h"));
+    await oneTurn($);
+
+    await clock.advance(60 * MINUTE);
+    expect(store.size).toBe(1);
+
+    await $.turn.start({text: "back before cold", turnId: "t2"});
+    expect(store.size).toBe(0);
+  },
+);
+
+test(
   "only pins the notice with coldAction notice",
-  {options: {coldAction: "notice"}},
+  warm({options: {coldAction: "notice"}}),
   async ($, on) => {
     const clock = mock.clock(on);
     const {statuses, commands} = engine(on, cacheWrite("1h"));
@@ -391,7 +672,7 @@ test(
 
 test(
   "does nothing once cold with coldAction off",
-  {options: {coldAction: "off"}},
+  warm({options: {coldAction: "off"}}),
   async ($, on) => {
     const clock = mock.clock(on);
     const {store, statuses, commands} = engine(on, cacheWrite("1h"));
@@ -404,7 +685,7 @@ test(
   },
 );
 
-test("/handoff off sits out the next gap", async ($, on) => {
+test("/handoff off sits out the next gap", warm(), async ($, on) => {
   const clock = mock.clock(on);
   const {forks, commands} = engine(on, cacheWrite("1h"));
   await $.session.start({
@@ -427,102 +708,499 @@ test("/handoff off sits out the next gap", async ($, on) => {
   expect(commands.length).toBe(0);
 });
 
-test("a resumed session with a stored handoff offers it, and /handoff now opens it", async ($, on) => {
-  const clock = mock.clock(on, {now: 10 * MINUTE});
-  const {statuses, commands, prompts, store} = engine(on, cacheWrite("1h"), {
-    stored: {
-      "handoff:session-1": {
-        cwd: "D:/ws/demo",
-        text: "stored body",
-        writtenAt: 5 * MINUTE,
-      },
-    },
-  });
-  await $.session.start({
-    cwd: "D:/ws/demo",
-    isInteractive: true,
-    surface: null,
-  });
-  expect(statuses[0]).toContain("/handoff now");
-
-  const answer = await $.command.run({
-    args: "now",
-    command: "handoff",
-    ...typed,
-  });
-  expect(answer.text).toContain("Opening a new conversation");
-  await clock.advance(1);
-  expect(commands[0]).toBe("clear");
-
-  await $.prompt.submit({origin: {kind: "composer"}, text: "go", wait: false});
-  expect(prompts[0]).toContain("stored body");
-  expect(store.size).toBe(0);
-});
-
-test("a new conversation restarted before its first prompt shows the handoff and still carries it", async ($, on) => {
-  mock.clock(on, {now: 10 * MINUTE});
-  const {statuses, notices, commands, prompts, store} = engine(
-    on,
-    cacheWrite("1h"),
-    {
+test(
+  "a resumed session with a stored handoff offers it, and /handoff now opens it",
+  warm(),
+  async ($, on) => {
+    const clock = mock.clock(on, {now: 10 * MINUTE});
+    const {statuses, commands, prompts, store} = engine(on, cacheWrite("1h"), {
       stored: {
         "handoff:session-1": {
           cwd: "D:/ws/demo",
-          fromSessionId: "session-0",
-          text: "carried body",
+          text: "stored body",
           writtenAt: 5 * MINUTE,
         },
       },
+    });
+    await $.session.start({
+      cwd: "D:/ws/demo",
+      isInteractive: true,
+      surface: null,
+    });
+    expect(statuses[0]).toContain("/handoff now");
+
+    const answer = await $.command.run({
+      args: "now",
+      command: "handoff",
+      ...typed,
+    });
+    expect(answer.text).toContain("Opening a new conversation");
+    await clock.advance(1);
+    expect(commands[0]).toBe("clear");
+
+    await $.prompt.submit({
+      origin: {kind: "composer"},
+      text: "go",
+      wait: false,
+    });
+    expect(prompts[0]).toContain("stored body");
+    expect(store.size).toBe(0);
+  },
+);
+
+test(
+  "the cold handoff names the new conversation after the ticket too",
+  warm(),
+  async ($, on) => {
+    const clock = mock.clock(on);
+    const {commands} = engine(on, cacheWrite("1h"), {
+      title: "block-company-login-decision_20261015_150400",
+      transcriptKeys: ["ABC-202"],
+    });
+    await oneTurn($);
+    await clock.advance(2 * 60 * MINUTE);
+    expect(commands[0]).toBe("clear");
+    expect(commands[1]).toMatch(/^rename ABC-202_\d{8}_\d{6}$/);
+  },
+);
+
+// The naming rules /rename-jira-stamp shares: a name typed with /rename, else
+// the key named most, the first on a tie, with standards, test case ids,
+// injected instructions and the git branch skipped.
+const ticketCases: [string, EngineOptions, RegExp][] = [
+  [
+    "the key mentioned most",
+    {
+      title: "",
+      transcriptKeys: [
+        "ABC-404",
+        "ABC-202",
+        "UTF-8",
+        "UTF-8",
+        "UTF-8",
+        "ABC-202",
+      ],
+    },
+    /^rename ABC-202_\d{8}_\d{6}$/,
+  ],
+  [
+    "the old name over a key only the instructions name",
+    {instructionKeys: ["ABC-505", "ABC-505"], transcriptKeys: []},
+    /^rename My work_\d{8}_\d{6}$/,
+  ],
+  [
+    "the conversation's key over the git branch's",
+    {gitBranch: "fix/ABC-606", title: "", transcriptKeys: ["ABC-707"]},
+    /^rename ABC-707_\d{8}_\d{6}$/,
+  ],
+  [
+    "the ticket over a test case id like P1-AP-03",
+    {title: "", transcriptKeys: ["P1-AP-03", "P1-AP-03", "ABC-202"]},
+    /^rename ABC-202_\d{8}_\d{6}$/,
+  ],
+  [
+    "the name typed with /rename over the ticket",
+    {title: "ABC-101", transcriptKeys: ["ABC-202", "ABC-202"]},
+    /^rename ABC-101_\d{8}_\d{6}$/,
+  ],
+];
+for (const [name, options, expected] of ticketCases) {
+  test(
+    `the cold handoff names the new conversation after ${name}`,
+    warm(),
+    async ($, on) => {
+      const clock = mock.clock(on);
+      const {commands} = engine(on, cacheWrite("1h"), options);
+      await oneTurn($);
+      await clock.advance(2 * 60 * MINUTE);
+      expect(commands[1]).toMatch(expected);
     },
   );
+}
+
+test(
+  "a new conversation restarted before its first prompt shows the handoff and still carries it",
+  warm(),
+  async ($, on) => {
+    mock.clock(on, {now: 10 * MINUTE});
+    const {statuses, notices, commands, prompts, store} = engine(
+      on,
+      cacheWrite("1h"),
+      {
+        stored: {
+          "handoff:session-1": {
+            cwd: "D:/ws/demo",
+            fromSessionId: "session-0",
+            text: "carried body",
+            writtenAt: 5 * MINUTE,
+          },
+        },
+      },
+    );
+    await $.session.start({
+      cwd: "D:/ws/demo",
+      isInteractive: true,
+      surface: null,
+    });
+    expect(notices.length).toBe(1);
+    expect(notices[0]).toContain("carried body");
+    expect(statuses[0]).toContain("Your next prompt includes it");
+    // Dated, since a restart may come the next day.
+    expect(statuses[0]).toMatch(/handoff of \d{4}-\d{2}-\d{2} \d{2}:\d{2}/);
+    expect(statuses[0]).toContain("/handoff shows it");
+
+    // A resumed screen may not redraw the notice, so /handoff prints it.
+    const shown = await $.command.run({args: "", command: "handoff", ...typed});
+    expect(shown.text).toContain("carried body");
+    expect(store.size).toBe(1);
+
+    await $.prompt.submit({
+      origin: {kind: "composer"},
+      text: "go",
+      wait: false,
+    });
+    expect(commands.length).toBe(0);
+    expect(prompts[0]).toContain("carried body");
+    expect(prompts[0]).toContain("claude --resume session-0");
+    expect(prompts[0]).toEndWith("go");
+    expect(store.size).toBe(0);
+  },
+);
+
+test(
+  "a taken /handoff falls back to /cache-handoff and session.start runs on",
+  warm(),
+  async ($, on) => {
+    mock.clock(on, {now: 10 * MINUTE});
+    const {statuses} = engine(on, cacheWrite("1h"), {
+      stored: {
+        "handoff:session-1": {
+          cwd: "D:/ws/demo",
+          text: "stored body",
+          writtenAt: 5 * MINUTE,
+        },
+      },
+      takenName: "handoff",
+    });
+    await $.session.start({
+      cwd: "D:/ws/demo",
+      isInteractive: true,
+      surface: null,
+    });
+    expect(statuses[0]).toContain("/cache-handoff now");
+
+    const answer = await $.command.run({
+      args: "",
+      command: "cache-handoff",
+      ...typed,
+    });
+    expect(answer.text).toContain("Usage: /cache-handoff off | on | now");
+  },
+);
+
+// A resumed session whose last reply ended at 09:00 UTC with `tokens` of
+// context, its cache write on a 1h tier, and one subagent reply after it.
+const LAST_REPLY_AT = Date.parse("2026-11-28T09:00:00.000Z");
+const lastReply = (tokens: number) =>
+  [
+    JSON.stringify({
+      isSidechain: false,
+      message: {
+        usage: {
+          cache_creation: {ephemeral_1h_input_tokens: 500},
+          cache_creation_input_tokens: 500,
+          cache_read_input_tokens: tokens - 502,
+          input_tokens: 2,
+        },
+      },
+      timestamp: "2026-11-28T09:00:00.000Z",
+      type: "assistant",
+    }),
+    JSON.stringify({
+      isSidechain: true,
+      message: {usage: {input_tokens: 9}},
+      timestamp: "2026-11-28T09:30:00.000Z",
+      type: "assistant",
+    }),
+  ].join("\n");
+
+const resumed: SessionMessage[] = [
+  {role: "user", text: "old work before the compaction", toolUses: []},
+  {
+    role: "user",
+    text: "This session is being continued from a previous conversation that ran out of context. Summary: the mod.",
+    toolUses: [],
+  },
+  {
+    role: "assistant",
+    text: "Reading the hook.",
+    toolUses: [
+      {
+        input: {file_path: "hooks/register.ts"},
+        text: "line one\nline two",
+        tool: "Read",
+        tool_use_id: "u1",
+      },
+    ],
+  },
+  {role: "user", text: "ship it", toolUses: []},
+];
+
+const resume = async (
+  $: Parameters<TestBody>[0],
+  clock: {advance: (ms: number) => Promise<void>},
+) => {
   await $.session.start({
     cwd: "D:/ws/demo",
     isInteractive: true,
     surface: null,
   });
-  expect(notices.length).toBe(1);
-  expect(notices[0]).toContain("carried body");
-  expect(statuses[0]).toContain("Your next prompt includes it");
-  // Dated, since a restart may come the next day.
-  expect(statuses[0]).toMatch(/handoff of \d{4}-\d{2}-\d{2} \d{2}:\d{2}/);
-  expect(statuses[0]).toContain("/handoff shows it");
+  await clock.advance(1);
+};
 
-  // A resumed screen may not redraw the notice, so /handoff prints it.
-  const shown = await $.command.run({args: "", command: "handoff", ...typed});
-  expect(shown.text).toContain("carried body");
-  expect(store.size).toBe(1);
+test("a resumed cold session of 50k or more gets a Haiku handoff and opens a new conversation from it", async ($, on) => {
+  const clock = mock.clock(on, {now: LAST_REPLY_AT + 20 * 60 * MINUTE});
+  const {completions, statuses, commands, prompts} = engine(
+    on,
+    lastReply(80_000),
+    {messages: resumed},
+  );
+  await resume($, clock);
+
+  expect(completions.length).toBe(1);
+  expect(completions[0]?.model).toBe("haiku");
+  const sent = completions[0]?.prompt ?? "";
+  expect(sent).not.toContain("old work before the compaction");
+  expect(sent).toContain("Summary: the mod.");
+  expect(sent).toContain(
+    '[Read {"file_path":"hooks/register.ts"}] -> line one line two',
+  );
+  expect(sent).toContain("User: ship it");
+  expect(statuses[0]).toContain("building a handoff from the transcript");
+  expect(commands[0]).toBe("clear");
 
   await $.prompt.submit({origin: {kind: "composer"}, text: "go", wait: false});
-  expect(commands.length).toBe(0);
-  expect(prompts[0]).toContain("carried body");
-  expect(prompts[0]).toContain("claude --resume session-0");
-  expect(prompts[0]).toEndWith("go");
-  expect(store.size).toBe(0);
+  expect(prompts[0]).toContain("rebuilt body");
+  expect(prompts[0]).toContain("claude --resume session-1");
 });
 
-test("a taken /handoff falls back to /cache-handoff and session.start runs on", async ($, on) => {
-  mock.clock(on, {now: 10 * MINUTE});
-  const {statuses} = engine(on, cacheWrite("1h"), {
-    stored: {
-      "handoff:session-1": {
-        cwd: "D:/ws/demo",
-        text: "stored body",
-        writtenAt: 5 * MINUTE,
-      },
-    },
-    takenName: "handoff",
+const quietCases: [string, number, number][] = [
+  ["a session resumed while its cache is warm", 30 * MINUTE, 80_000],
+  ["a cold session under 50k", 20 * 60 * MINUTE, 20_000],
+];
+for (const [name, gap, tokens] of quietCases) {
+  test(`builds no handoff for ${name}`, async ($, on) => {
+    const clock = mock.clock(on, {now: LAST_REPLY_AT + gap});
+    const {completions, statuses, store} = engine(on, lastReply(tokens), {
+      messages: resumed,
+    });
+    await resume($, clock);
+    expect(completions.length).toBe(0);
+    expect(statuses.length).toBe(0);
+    expect(store.size).toBe(0);
   });
-  await $.session.start({
-    cwd: "D:/ws/demo",
-    isInteractive: true,
-    surface: null,
-  });
-  expect(statuses[0]).toContain("/cache-handoff now");
+}
 
-  const answer = await $.command.run({
-    args: "",
-    command: "cache-handoff",
-    ...typed,
+test("builds no handoff for a new session with no reply yet", async ($, on) => {
+  const clock = mock.clock(on, {now: LAST_REPLY_AT + 20 * 60 * MINUTE});
+  const {completions, statuses} = engine(on, "", {messages: resumed});
+  await resume($, clock);
+  expect(completions.length).toBe(0);
+  expect(statuses.length).toBe(0);
+});
+
+for (const reply of ["api-error", "reject"] as const) {
+  test(`keeps the session as it is when Haiku gives ${reply === "reject" ? "a rejection" : "an API error"}`, async ($, on) => {
+    const clock = mock.clock(on, {now: LAST_REPLY_AT + 20 * 60 * MINUTE});
+    const {statuses, store, commands} = engine(on, lastReply(80_000), {
+      completeReply: reply,
+      messages: resumed,
+    });
+    await resume($, clock);
+    expect(statuses.at(-1)).toContain("the session is kept as it is");
+    expect(store.size).toBe(0);
+    expect(commands.length).toBe(0);
   });
-  expect(answer.text).toContain("Usage: /cache-handoff off | on | now");
+}
+
+test("keeps nothing when Haiku says the work is finished", async ($, on) => {
+  const clock = mock.clock(on, {now: LAST_REPLY_AT + 20 * 60 * MINUTE});
+  const {statuses, store, commands} = engine(on, lastReply(80_000), {
+    completeReply: {text: "NO_HANDOFF"},
+    messages: resumed,
+  });
+  await resume($, clock);
+  expect(statuses.at(-1)).toBeUndefined();
+  expect(store.size).toBe(0);
+  expect(commands.length).toBe(0);
+});
+
+test(
+  "with coldAction notice the built handoff waits for /handoff now",
+  {options: {coldAction: "notice"}},
+  async ($, on) => {
+    const clock = mock.clock(on, {now: LAST_REPLY_AT + 20 * 60 * MINUTE});
+    const {statuses, store, commands} = engine(on, lastReply(80_000), {
+      messages: resumed,
+    });
+    await resume($, clock);
+    expect(commands.length).toBe(0);
+    expect(store.size).toBe(1);
+    expect(statuses.at(-1)).toContain("/handoff now");
+  },
+);
+
+test(
+  "with coldAction off a cold resume builds nothing",
+  {options: {coldAction: "off"}},
+  async ($, on) => {
+    const clock = mock.clock(on, {now: LAST_REPLY_AT + 20 * 60 * MINUTE});
+    const {completions} = engine(on, lastReply(80_000), {messages: resumed});
+    await resume($, clock);
+    expect(completions.length).toBe(0);
+  },
+);
+
+const typedPrompt = (text: string) => ({
+  origin: {kind: "composer" as const},
+  text,
+  wait: false,
+});
+
+test("forks no handoff at 54 minutes by default and does nothing at cold", async ($, on) => {
+  const clock = mock.clock(on);
+  const {forks, commands, statuses} = engine(on, cacheWrite("1h"));
+  await oneTurn($);
+  await clock.advance(3 * 60 * MINUTE);
+  expect(forks.length).toBe(0);
+  expect(commands.length).toBe(0);
+  expect(statuses.length).toBe(0);
+});
+
+test("the first prompt after a cold gap is held while Haiku writes the handoff, then sent in the new conversation", async ($, on) => {
+  const clock = mock.clock(on);
+  const {box, completions, commands, prompts, statuses} = engine(
+    on,
+    cacheWrite("1h"),
+    {messages: resumed},
+  );
+  await oneTurn($);
+  await clock.advance(61 * MINUTE);
+
+  await $.prompt.submit(typedPrompt("go on"));
+  expect(prompts.length).toBe(0);
+  await clock.advance(1);
+  expect(completions.length).toBe(1);
+  expect(statuses[0]).toContain("building a handoff from the transcript");
+  expect(commands[0]).toBe("clear");
+  expect(box.text).toBe("");
+  expect(prompts.length).toBe(1);
+  expect(prompts[0]).toContain("rebuilt body");
+  expect(prompts[0]).toEndWith("go on");
+});
+
+test(
+  "with coldAction notice a held prompt goes back to the box",
+  {options: {coldAction: "notice"}},
+  async ($, on) => {
+    const clock = mock.clock(on);
+    const {box, commands, prompts} = engine(on, cacheWrite("1h"), {
+      messages: resumed,
+    });
+    await oneTurn($);
+    await clock.advance(61 * MINUTE);
+    await $.prompt.submit(typedPrompt("go on"));
+    await clock.advance(1);
+    expect(commands.length).toBe(0);
+    expect(prompts.length).toBe(0);
+    expect(box.text).toBe("go on");
+  },
+);
+
+const passingGaps: [string, number, number][] = [
+  ["a warm gap", 30 * MINUTE, 120_000],
+  ["a cold gap under 50k", 2 * 60 * MINUTE, 20_000],
+];
+for (const [name, gap, contextTokens] of passingGaps) {
+  test(`the first prompt after ${name} passes with no Haiku call`, async ($, on) => {
+    const clock = mock.clock(on);
+    const {completions, prompts} = engine(on, cacheWrite("1h"), {
+      contextTokens,
+      messages: resumed,
+    });
+    await oneTurn($);
+    await clock.advance(gap);
+    await $.prompt.submit(typedPrompt("go on"));
+    expect(prompts).toEqual(["go on"]);
+    expect(completions.length).toBe(0);
+  });
+}
+
+test(
+  "a cache-keepalive refresh moves the cold time, so a prompt before it passes",
+  {plugins: [keepalive]},
+  async ($, on) => {
+    const clock = mock.clock(on);
+    const {completions, prompts} = engine(on, cacheWrite("1h"), {
+      forkCacheRead: 90_000,
+      messages: resumed,
+    });
+    await oneTurn($);
+    await clock.advance(61 * MINUTE);
+    await $.prompt.submit(typedPrompt("go on"));
+    expect(prompts).toEqual(["go on"]);
+    expect(completions.length).toBe(0);
+  },
+);
+
+for (const reply of ["api-error", {text: "NO_HANDOFF"}] as const) {
+  test(`a held prompt is sent to the old conversation when Haiku gives ${reply === "api-error" ? "an API error" : "NO_HANDOFF"}`, async ($, on) => {
+    const clock = mock.clock(on);
+    const {completions, commands, prompts} = engine(on, cacheWrite("1h"), {
+      completeReply: reply,
+      messages: resumed,
+    });
+    await oneTurn($);
+    await clock.advance(61 * MINUTE);
+    await $.prompt.submit(typedPrompt("go on"));
+    await clock.advance(1);
+    expect(commands.length).toBe(0);
+    expect(prompts).toEqual(["go on"]);
+    expect(completions.length).toBe(1);
+  });
+}
+
+test("prompts sent while a resume's handoff is written are held, slash commands pass", async ($, on) => {
+  const clock = mock.clock(on, {now: LAST_REPLY_AT + 20 * 60 * MINUTE});
+  let answer = (): void => undefined;
+  const completeGate = new Promise<void>((resolve) => {
+    answer = resolve;
+  });
+  const {box, commands, prompts} = engine(on, lastReply(80_000), {
+    completeGate,
+    messages: resumed,
+  });
+  await resume($, clock);
+  expect(commands.length).toBe(0);
+
+  await $.prompt.submit(typedPrompt("first"));
+  await $.prompt.submit({
+    origin: {asUser: true, kind: "plugin", name: "orregram"},
+    text: "from the phone",
+    wait: false,
+  });
+  await $.prompt.submit({
+    ...typedPrompt("/status"),
+    command: {args: "", name: "status"},
+  });
+  expect(prompts).toEqual(["/status"]);
+
+  answer();
+  await clock.advance(1);
+  expect(commands[0]).toBe("clear");
+  expect(box.text).toBe("");
+  // Sent again in the order held, the first carrying the handoff.
+  expect(prompts[1]).toContain("rebuilt body");
+  expect(prompts[1]).toEndWith("first");
+  expect(prompts[2]).toBe("from the phone");
 });

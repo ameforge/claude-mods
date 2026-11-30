@@ -2,32 +2,39 @@
 
 A Claude Code mod that saves you from paying to re-cache a long conversation after you step away.
 
-Claude Code keeps your conversation in a prompt cache for about an hour. If you come back after the cache has expired, your next prompt sends the whole transcript again at the full price. cache-handoff writes a short handoff note while the cache is still warm, and once the cache has gone cold it opens a fresh conversation that starts from that note.
+Claude Code keeps your conversation in a prompt cache for about an hour. If you come back after the cache has expired, your next prompt sends the whole transcript again at the full price. When you return to a conversation whose cache has gone cold, cache-handoff has Haiku write a short handoff note from the transcript and opens a fresh conversation that starts from that note.
 
 ## How it works
 
 Times count from the end of your last turn, on the usual 1 hour cache.
 
-| When          | What happens                                                                                                                                                                                                                                                       |
-| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| 0 min         | Your turn ends. The mod starts watching, but only if the conversation holds 50k context tokens or more. Smaller ones are cheap to re-cache, so it leaves them alone.                                                                                               |
-| 54 min        | The mod asks Claude for a handoff note (goal, progress, decisions, files, next step) while the cache is still warm. If the work is finished, Claude says so and nothing is saved.                                                                                  |
-| 54 to 114 min | The cache is still warm. Come back now and you simply continue the full conversation; the saved note is discarded.                                                                                                                                                 |
-| 114 min       | The cache is cold. The mod runs `/clear` and renames the new conversation to `<old name>_YYYYMMDD_HHMMSS` if the old one had a name. A stamp left by an earlier handoff is replaced, so `task_20261015_150400` becomes `task_20261015_170432`, not a longer chain. |
-| 114 min       | The handoff note is shown on the new conversation's screen, so you can see where the work stopped and what comes next before you type. The model does not read this copy.                                                                                          |
-| Later         | The first prompt you type there carries the handoff note in front of your text, once.                                                                                                                                                                              |
+| When                      | What happens                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 0 min                     | Your turn ends. The mod starts watching, but only if the conversation holds 50k context tokens or more. Smaller ones are cheap to re-cache, so it leaves them alone.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| Under 60 min              | The cache is still warm. Come back now and you simply continue the full conversation.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| After 60 min, your prompt | The cache is cold, so the mod holds your first prompt and asks Haiku for a handoff note (goal, progress, decisions, files, next step) from the transcript. A line under the prompt says it is building one, which takes a few seconds. If the work is finished, Haiku says so and your prompt is simply sent to the old conversation.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| Once the note is written  | The name is the last one you typed with `/rename`. Without one, it is the Jira key the conversation mentions most, such as `ABC-202`, counting your prompts, Claude's replies and tool results but not instructions like `CLAUDE.md` or the git branch name, and skipping test case ids like `AP-03`, since a Jira number never starts with 0; with no key it is the conversation's name, and with no name the mod first runs `/rename` with no name so Claude Code picks one. Then it runs `/clear` and renames the new conversation to `<name>_YYYYMMDD_HHMMSS`. A stamp left by an earlier handoff is replaced, so `task_20261015_150400` becomes `task_20261015_170432`, not a longer chain. A name holding a ticket key keeps only the key, upper-cased, so `app-ticket-abc-101` becomes `ABC-101_20261116_134638`. |
+| Then                      | The handoff note is shown on the new conversation's screen, and your held prompt goes out with the handoff note in front of it, once, with no second Enter.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+
+Haiku reads only the part after the last compaction: your prompts and Claude's replies in full, and each tool call with its result cut to one line. You pay for a handoff only on the conversations you actually come back to, at Haiku's price, instead of re-caching the whole transcript.
+
+The same happens when you reopen a conversation with `claude --resume <id>` after Claude Code was closed: if its last reply is more than an hour old and held 50k context tokens or more, Haiku writes the handoff as soon as it opens, and anything you send meanwhile is held the same way.
+
+While Haiku writes, every prompt you send is held, so none of it reaches the old conversation. Once Haiku is done, each held prompt is sent again on its own, typed or relayed by a plugin as your own words, such as a message from your phone. Slash commands are not held. If Haiku fails, or the transcript is too long for it, a notice says so, your prompt is sent, and the conversation stays as it is.
+
+With cache-keepalive installed, each refresh it makes keeps the cache warm for another hour, so the cold time moves to one hour after its last refresh.
 
 Your old conversation is never changed. The carried handoff ends with the command to reopen it in full: `claude --resume <old id>`.
 
-On the 5 minute cache tier there is not enough time to write a handoff, so the mod does nothing for that conversation: no handoff and no reminder.
+On the 5 minute cache tier the mod does nothing for that conversation.
 
 Left unset, Claude Code picks the tier itself: 1 hour on a subscription within its usage limits, 5 minutes on an API key, Bedrock, Vertex or Foundry. To keep the 1 hour tier, and with it the handoff, add `"promptCacheTtl": "1h"` to your `settings.json` (or set `CLAUDE_CODE_PROMPT_CACHE_TTL=1h`). A 1 hour cache write costs more than a 5 minute one, so this is your call.
 
 ## Install
 
 ```
-/plugin marketplace add pnam16/claude-mods
-/plugin install cache-handoff@ame-mods
+/plugin marketplace add ameforge/claude-mods
+/plugin install cache-handoff@amemods
 ```
 
 This needs a Claude Code build that supports mods (hooks modules loaded from `hooks/hooks.json`).
@@ -41,19 +48,25 @@ The mod runs on its own. The `/handoff` command controls it for the current sess
 | `/handoff`     | Show whether it is armed and whether a handoff is stored. In a new conversation waiting for its first prompt, print the handoff that prompt will carry. |
 | `/handoff off` | Stop watching this session.                                                                                                                             |
 | `/handoff on`  | Start watching again from the next turn.                                                                                                                |
-| `/handoff now` | Open the new conversation from the stored handoff right away, for example after you resumed a session with `claude --resume`.                           |
+| `/handoff now` | Open the new conversation from the stored handoff right away, for example one kept with `coldAction` at `notice`.                                       |
 
 If another plugin already owns `/handoff`, the command registers as `/cache-handoff` instead and takes the same arguments.
 
+To stamp a name on a conversation yourself, the way a handoff does, install the `rename-jira-stamp` mod and run `/rename-jira-stamp [name]`. `/handoff rename` was removed in 0.5.0.
+
 ## Settings
 
-Set `coldAction` in `/plugin configure`:
+Set these in `/plugin configure`.
 
-| Value           | When the cache goes cold                                                                                 |
-| --------------- | -------------------------------------------------------------------------------------------------------- |
-| `new` (default) | Open a new conversation from the handoff, as described above.                                            |
-| `notice`        | Only show a reminder under the prompt; `/handoff now` still opens the new conversation when you want it. |
-| `off`           | Do nothing at cold. The handoff is still written at 54 min and kept until your next turn.                |
+`coldAction`, once a cold conversation is used again:
+
+| Value           | What happens                                                                                                                                            |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `new` (default) | Open a new conversation from the handoff, as described above.                                                                                           |
+| `notice`        | Keep the handoff and show a reminder under the prompt; your prompt comes back to the box, and `/handoff now` opens the new conversation if you want it. |
+| `off`           | Build no handoff from the transcript, and do nothing at cold.                                                                                           |
+
+`warmHandoff`, off by default. Set it to `on` to also write the handoff about 54 minutes after your last turn, while the cache is still warm, as versions before 0.7.0 did. The session's own model writes it over the warm cache, which also keeps the cache warm for another hour, so cold comes at 114 minutes. Then, without waiting for a prompt, the mod opens the new conversation from it (`coldAction` at `new`) or pins a reminder (`notice`). It costs one model call on every long idle gap, including the many conversations you never come back to.
 
 To try the whole cycle in a few minutes, shorten the timings before starting Claude Code:
 
@@ -67,12 +80,14 @@ CACHE_HANDOFF_TTL_MIN=3 CACHE_HANDOFF_LEAD_MIN=1 claude
 
 ## Good to know
 
-- Writing the handoff is one extra model call per long idle gap. It reads the warm cache, so it is cheap, and it also keeps the cache warm for another hour.
-- Only a prompt you type takes the handoff. Messages from other sessions and plugin prompts pass through unchanged.
+- A handoff costs one Haiku call over the filtered transcript, only when you come back to a cold conversation.
+- A prompt held while Haiku writes comes back as text only; add any image or file you attached again.
+- Only your own prompt takes the handoff: one you type, or one a plugin relays as your words with `asUser`, such as a message from your phone. Messages from other sessions and other plugin prompts pass through unchanged. If one of those starts a turn while Haiku writes, the old conversation is cached again anyway, so the handoff is dropped.
 - The new conversation does not inherit the old one's todo list, permissions granted during that session, or background tasks.
-- The mod works only while Claude Code is open. A handoff saved before you quit is offered again when you resume that session, and is dropped after 7 days if nobody comes back for it. If Claude Code restarts after the switch but before your first prompt, the new conversation shows the handoff again and your first prompt still carries it.
-- The handoff is kept in the mod's own local storage inside Claude Code. Nothing is sent anywhere else.
-- The mod reads the session transcript with `tail` and `grep` when they are on PATH, to find the cache tier and the conversation name.
+- A handoff kept with `coldAction` at `notice` is dropped after 7 days if nobody comes back for it. If Claude Code restarts after the switch but before your first prompt, the new conversation shows the handoff again and your first prompt still carries it.
+- The handoff is kept in the mod's own local storage inside Claude Code. Apart from the Haiku call, nothing is sent anywhere else.
+- When you come back after the cache went cold and the mod wrote nothing and said nothing, it adds one dim line to the conversation saying why, such as `cache-handoff: 180 minute idle gap, no handoff: context 20k tokens, under 50k`. The model does not see it.
+- The mod reads the session transcript with `rg` (ripgrep) to find the cache tier, the last reply, the conversation name and its ticket, on Windows, macOS and Linux alike. Without `rg` on PATH it reads the whole file instead, which works only up to 4 MiB.
 
 ## More detail
 

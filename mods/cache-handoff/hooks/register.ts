@@ -1,16 +1,33 @@
-import type {EngineInterface, Register, Timer} from "claude-code";
+import type {
+  EngineInterface,
+  Register,
+  SessionMessage,
+  Timer,
+} from "claude-code";
+import {
+  errorText,
+  nameSession,
+  pad,
+  stampedTitle,
+  type TranscriptIo,
+} from "./naming";
 
 const MINUTE_MS = 60_000;
 const POLL_MS = 30_000;
 // A conversation smaller than this costs little to re-cache, so the mod
 // leaves it alone.
 const MIN_CONTEXT_TOKENS = 50_000;
+// A fork that read at least this much from the cache found it warm, as
+// cache-keepalive judges its own refresh.
+const MIN_CACHE_READ_TOKENS = 1_000;
 // Rows read back from the transcript's end when looking for the cache tier.
 const TIER_SCAN_ROWS = 400;
 // Stored handoffs nobody came back for are dropped after this long.
 const STORE_MAX_AGE_MS = 7 * 24 * 60 * MINUTE_MS;
 const STORE_PREFIX = "handoff:";
 const NO_HANDOFF = "NO_HANDOFF";
+// How long Haiku may take on a handoff before the held prompts go back.
+const REBUILD_TIMEOUT_MS = 2 * MINUTE_MS;
 
 const HANDOFF_PROMPT = [
   "This session has been idle and its prompt cache is about to expire.",
@@ -38,14 +55,18 @@ const config = {
   coldAction: "new" as ColdAction,
   // The slash command's name: cache-handoff when another plugin owns handoff.
   command: "handoff",
+  // warmHandoff from /plugin configure: fork a handoff at [54m].
+  isWarmHandoff: false,
   leadMs: 6 * MINUTE_MS,
 };
 
 // The main loop's idle clock; the module's own, so a reload starts it over.
 const idle = {
-  // The handoff fork read the cache and so refreshed it: the cache goes cold
-  // one TTL after the later of this and the last turn.
+  // A fork read the cache and so refreshed it, the handoff's own or another
+  // plugin's such as cache-keepalive's: the cache goes cold one TTL after the
+  // later of this and the last turn.
   forkedAt: undefined as number | undefined,
+  heldPrompts: [] as {text: string; isRelayed: boolean}[],
   isArmed: false,
   isColdHandled: false,
   isDisabled: false,
@@ -56,13 +77,19 @@ const idle = {
   // A prompt typed while the handoff forks: turn.start cannot tell that turn
   // from the fork's own, so prompt.submit marks it.
   isPromptedWhileWriting: false,
+  // Haiku is writing a handoff; the person's prompts wait in heldPrompts.
+  isRebuilding: false,
   isWriting: false,
   lastTurnEndAt: undefined as number | undefined,
   // The handoff the next typed prompt of the new conversation carries, and
   // the store key it came from.
   pendingHandoff: undefined as string | undefined,
   pendingKey: undefined as string | undefined,
+  // Why the mod sits out the current gap, or undefined while it watches it.
+  skipReason: undefined as string | undefined,
   transcriptPath: undefined as string | undefined,
+  // Main turns started so far, so a rebuild sees one that ran meanwhile.
+  turnStarts: 0,
 };
 
 let poller: Timer | undefined;
@@ -136,48 +163,62 @@ const homeDir = async ($: EngineInterface) => {
 // Code names its project folders.
 const transcriptPath = async ($: EngineInterface) => {
   if (idle.transcriptPath !== undefined) return idle.transcriptPath;
-  const project = (await $.session.cwd()).replace(/[^a-zA-Z0-9]/g, "-");
-  return `${await homeDir($)}/.claude/projects/${project}/${await $.session.id()}.jsonl`;
+  const project = (await $.session.root()).replace(/[^a-zA-Z0-9]/g, "-");
+  const configDir =
+    (await $.env.get("CLAUDE_CONFIG_DIR")) ?? `${await homeDir($)}/.claude`;
+  return `${configDir}/projects/${project}/${await $.session.id()}.jsonl`;
+};
+
+const transcriptIo = async ($: EngineInterface): Promise<TranscriptIo> => ({
+  log: (text) => $.ui.log(`cache-handoff: ${text}`),
+  path: await transcriptPath($),
+  read: (path) => $.fs.read(path),
+  rename: () => $.command.run({command: "rename"}),
+  run: (argv) => $.process.run(argv),
+});
+
+// The fields that decide the tier, as `rg -n -o` prints them: `<row>:<field>`.
+// Quotes inside a message are escaped, so only a row's own fields match.
+const TIER_FIELDS = '"isSidechain":true|"ephemeral_(1h|5m)_input_tokens":[1-9]';
+
+// The tier of the newest main-thread row that wrote the cache.
+const tierOfFields = (printed: string): CacheTier => {
+  const rows = new Map<number, string>();
+  for (const line of printed.split("\n")) {
+    const at = line.indexOf(":");
+    const row = Number(line.slice(0, at));
+    if (at > 0) rows.set(row, (rows.get(row) ?? "") + line.slice(at + 1));
+  }
+  for (const row of [...rows.keys()].sort((a, b) => b - a)) {
+    const fields = rows.get(row) ?? "";
+    if (fields.includes('"isSidechain"')) continue;
+    if (fields.includes("_1h_")) return "1h";
+    if (fields.includes("_5m_")) return "5m";
+  }
+  return "unknown";
 };
 
 const readTier = async ($: EngineInterface): Promise<CacheTier> => {
   const path = await transcriptPath($);
-  // A long transcript is past the 4 MiB that $.fs.read takes, so read its tail.
   try {
-    const tail = await $.process.run([
-      "tail",
+    const found = await $.process.run([
+      "rg",
+      "--no-config",
       "-n",
-      String(TIER_SCAN_ROWS),
+      "-o",
+      "-e",
+      TIER_FIELDS,
+      "--",
       path,
     ]);
-    if (tail.exitCode === 0) return cacheTier(tail.stdout);
+    if (found.exitCode <= 1) return tierOfFields(found.stdout);
   } catch {
-    // no tail on PATH
+    // no rg on PATH
   }
   try {
     return cacheTier(String(await $.fs.read(path)));
   } catch {
     return "unknown";
-  }
-};
-
-// The name /rename last gave this session; /rename writes it to the
-// transcript as a custom-title row, anywhere in the file.
-const sessionTitle = async ($: EngineInterface) => {
-  try {
-    const found = await $.process.run([
-      "grep",
-      "-F",
-      '"type":"custom-title"',
-      await transcriptPath($),
-    ]);
-    const rows = found.stdout.trim().split("\n");
-    const title = JSON.parse(rows[rows.length - 1] ?? "").customTitle;
-    return typeof title === "string" && title.trim() !== ""
-      ? title.trim()
-      : undefined;
-  } catch {
-    return undefined;
   }
 };
 
@@ -209,8 +250,6 @@ const writeHandoff = async ($: EngineInterface, now: number) => {
   $.ui.toast(`Cache handoff written at ${clockTime(now)}.`);
 };
 
-const pad = (n: number) => String(n).padStart(2, "0");
-
 const clockTime = (ms: number) => {
   const at = new Date(ms);
   return `${pad(at.getHours())}:${pad(at.getMinutes())}`;
@@ -219,24 +258,6 @@ const clockTime = (ms: number) => {
 const dateTime = (ms: number) => {
   const at = new Date(ms);
   return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${clockTime(ms)}`;
-};
-
-// Appended to a renamed conversation's title: YYYYMMDD_HHMMSS, no spaces.
-const titleStamp = (ms: number) => {
-  const at = new Date(ms);
-  const date = `${at.getFullYear()}${pad(at.getMonth() + 1)}${pad(at.getDate())}`;
-  return `${date}_${pad(at.getHours())}${pad(at.getMinutes())}${pad(at.getSeconds())}`;
-};
-
-// The title without the stamps earlier handoffs appended, in this format or
-// 0.4.0's "_YYYY-MM-DD HH:MM", so a conversation handed off again gets one
-// fresh stamp instead of a growing chain.
-const TRAILING_STAMP = /(?:_\d{8}_\d{6}|[_ ]\d{4}-\d{2}-\d{2} \d{2}:\d{2})$/;
-
-const baseTitle = (title: string) => {
-  let base = title;
-  while (TRAILING_STAMP.test(base)) base = base.replace(TRAILING_STAMP, "");
-  return base;
 };
 
 const coldNotice = (coldAt: number, stored: StoredHandoff | undefined) => {
@@ -263,7 +284,9 @@ const startFromHandoff = async (
   now: number,
 ) => {
   const oldId = await $.session.id();
-  const title = await sessionTitle($);
+  // Named before the clear, so the new conversation gets a name worth
+  // recognising.
+  const title = await nameSession(await transcriptIo($));
   await $.command.run({command: "clear"});
   idle.transcriptPath = undefined;
   idle.lastTurnEndAt = undefined;
@@ -279,7 +302,7 @@ const startFromHandoff = async (
     // refused rename only leaves it unnamed.
     try {
       await $.command.run({
-        args: `${baseTitle(title)}_${titleStamp(now)}`,
+        args: stampedTitle(title, now),
         command: "rename",
       });
     } catch (error) {
@@ -333,6 +356,265 @@ const carryHandoff = async (
   );
 };
 
+// The fields of a main-thread reply's row that say when it ended and how big
+// the context was, as `rg -n -o` prints them.
+const TURN_FIELDS =
+  '"isSidechain":true|"type":"assistant"|"timestamp":"[^"]+"|"(input_tokens|cache_creation_input_tokens|cache_read_input_tokens)":[0-9]+';
+
+// The end and context size of the transcript's newest main-thread reply, or
+// undefined for a session with none.
+const lastReplyOf = (printed: string) => {
+  const rows = new Map<number, string[]>();
+  for (const line of printed.split("\n")) {
+    const at = line.indexOf(":");
+    if (at > 0) {
+      const row = Number(line.slice(0, at));
+      rows.set(row, [...(rows.get(row) ?? []), line.slice(at + 1)]);
+    }
+  }
+  for (const row of [...rows.keys()].sort((a, b) => b - a)) {
+    const fields = rows.get(row) ?? [];
+    if (
+      fields.includes('"isSidechain":true') ||
+      !fields.includes('"type":"assistant"')
+    )
+      continue;
+    const value = (name: string) =>
+      fields
+        .find((field) => field.startsWith(`"${name}":`))
+        ?.slice(name.length + 3);
+    const tokens = [
+      "input_tokens",
+      "cache_creation_input_tokens",
+      "cache_read_input_tokens",
+    ]
+      .map((name) => Number(value(name) ?? 0))
+      .reduce((sum, n) => sum + n, 0);
+    const at = Date.parse(String(value("timestamp")).replace(/"/g, ""));
+    // A synthetic reply (an API error) carries no usage.
+    if (tokens > 0 && Number.isFinite(at)) return {at, tokens};
+  }
+  return undefined;
+};
+
+const readLastReply = async ($: EngineInterface) => {
+  const path = await transcriptPath($);
+  try {
+    const found = await $.process.run([
+      "rg",
+      "--no-config",
+      "-n",
+      "-o",
+      "-e",
+      TURN_FIELDS,
+      "--",
+      path,
+    ]);
+    // The first 4 MiB are kept, so a cut output may miss the newest reply.
+    if (found.exitCode > 1 || found.isStdoutTruncated) return undefined;
+    return lastReplyOf(found.stdout);
+  } catch {
+    // no rg on PATH
+  }
+  try {
+    const pattern = new RegExp(TURN_FIELDS, "g");
+    const printed = String(await $.fs.read(path))
+      .split("\n")
+      .flatMap((row, i) =>
+        [...row.matchAll(pattern)].map(([match]) => `${i + 1}:${match}`),
+      )
+      .join("\n");
+    return lastReplyOf(printed);
+  } catch {
+    return undefined;
+  }
+};
+
+const COMPACT_SUMMARY =
+  "This session is being continued from a previous conversation";
+const TOOL_LINE_CHARS = 160;
+
+const oneLine = (text: string) => {
+  const line = text.replace(/\s+/g, " ").trim();
+  return line.length > TOOL_LINE_CHARS
+    ? `${line.slice(0, TOOL_LINE_CHARS)}...`
+    : line;
+};
+
+// The conversation since its last compaction: the person's and Claude's text,
+// each tool call and its result on one line.
+const filteredTranscript = (messages: readonly SessionMessage[]) => {
+  const start = messages.findLastIndex(
+    (m) => m.role === "user" && m.text.startsWith(COMPACT_SUMMARY),
+  );
+  return messages
+    .slice(Math.max(start, 0))
+    .flatMap((m) => [
+      ...(m.text.trim() === ""
+        ? []
+        : [`${m.role === "user" ? "User" : "Claude"}: ${m.text.trim()}`]),
+      ...m.toolUses.map(
+        (use) =>
+          `[${use.tool} ${oneLine(JSON.stringify(use.input))}] -> ${oneLine(use.text ?? "")}`,
+      ),
+    ])
+    .join("\n\n");
+};
+
+const offerStored = ($: EngineInterface, stored: StoredHandoff) => {
+  showNotice(
+    $,
+    `Handoff from ${dateTime(stored.writtenAt)} stored. Run /${config.command} now to continue from it.`,
+  );
+};
+
+const clearNotice = ($: EngineInterface) => {
+  idle.isNoticeShown = false;
+  $.ui.status(undefined);
+};
+
+const coldAt = (lastTurnEndAt: number) =>
+  Math.max(lastTurnEndAt, idle.forkedAt ?? 0) + config.cacheTtlMs;
+
+// The prompt that opens the new conversation, which carries the handoff once.
+const withPendingHandoff = async ($: EngineInterface, text: string) => {
+  if (idle.pendingHandoff === undefined) return text;
+  const carried = `${idle.pendingHandoff}\n\n${text}`;
+  if (idle.pendingKey !== undefined) await $.store.delete(idle.pendingKey);
+  idle.pendingHandoff = undefined;
+  idle.pendingKey = undefined;
+  return carried;
+};
+
+// Prompts held while Haiku wrote are sent again, so one Enter is enough. Only
+// with a handoff offered (notice) does a typed one go back to the box, so the
+// person can pick /handoff now over the old conversation.
+const returnHeldPrompts = async (
+  $: EngineInterface,
+  isHandoffOffered: boolean,
+) => {
+  const held = idle.heldPrompts;
+  idle.heldPrompts = [];
+  const toBox = isHandoffOffered ? held.filter((p) => !p.isRelayed) : [];
+  // The mod's own submit skips its own prompt.submit hook, so it carries the
+  // handoff here.
+  for (const prompt of held.filter((p) => !toBox.includes(p)))
+    void $.prompt
+      .submit({asUser: true, text: await withPendingHandoff($, prompt.text)})
+      .catch((error) =>
+        $.ui.log(
+          `cache-handoff: could not send the held prompt again: ${errorText(error)}`,
+        ),
+      );
+  const typed = toBox.map((p) => p.text).join("\n\n");
+  if (typed === "") return;
+  const box = await $.prompt.read();
+  if (box.text.includes(typed)) return;
+  const filled = await $.prompt.fill({
+    text: box.text.trim() === "" ? typed : `${typed}\n\n${box.text}`,
+  });
+  if (!filled.isFilled)
+    $.ui.log(`cache-handoff: could not put the held prompt back:\n\n${typed}`);
+};
+
+// Haiku writes the handoff from the transcript, never the session's model,
+// whose fork would re-cache the whole transcript.
+const buildHandoff = async ($: EngineInterface, key: string, now: number) => {
+  idle.isRebuilding = true;
+  const turnStarts = idle.turnStarts;
+  let isOffered = false;
+  try {
+    const transcript = filteredTranscript(await $.session.messages());
+    if (transcript === "") {
+      $.ui.log("cache-handoff: no messages to build a handoff from");
+      return;
+    }
+    showNotice(
+      $,
+      "cache-handoff: building a handoff from the transcript, a few seconds...",
+    );
+    // A model blocked by managed settings rejects instead of resolving.
+    const reply = await $.model
+      .complete({
+        effort: "low",
+        maxTokens: 4096,
+        model: "haiku",
+        prompt: `<transcript>\n${transcript}\n</transcript>\n\n${HANDOFF_PROMPT}`,
+        timeoutMs: REBUILD_TIMEOUT_MS,
+      })
+      .catch((error: unknown) => ({
+        isAnswered: false as const,
+        reason: errorText(error),
+      }));
+    // A turn the person did not type, such as a peer's message, ran meanwhile
+    // and cached the old conversation again: the handoff is moot.
+    if (idle.turnStarts !== turnStarts) {
+      $.ui.log("cache-handoff: a turn ran while Haiku wrote, no handoff kept");
+      return;
+    }
+    if (!reply.isAnswered) {
+      showNotice(
+        $,
+        `cache-handoff: no handoff built (${reply.reason}); the session is kept as it is.`,
+      );
+      return;
+    }
+    if (reply.text.trim() === NO_HANDOFF) {
+      clearNotice($);
+      $.ui.log("cache-handoff: the work is finished, no handoff built");
+      return;
+    }
+    const stored: StoredHandoff = {
+      cwd: await $.session.cwd(),
+      text: reply.text,
+      writtenAt: now,
+    };
+    await $.store.set(key, stored);
+    if (config.coldAction === "new") {
+      try {
+        await startFromHandoff($, key, stored, now);
+        return;
+      } catch (error) {
+        $.ui.log(
+          `cache-handoff: could not open a new conversation: ${errorText(error)}`,
+        );
+      }
+    }
+    offerStored($, stored);
+    isOffered = true;
+  } finally {
+    idle.isRebuilding = false;
+    await returnHeldPrompts($, isOffered);
+  }
+};
+
+// A resumed session whose cache went cold with no handoff written, so only a
+// session that is reopened pays for one.
+const rebuildIfCold = async ($: EngineInterface, key: string) => {
+  const last = await readLastReply($);
+  const now = await $.clock.now();
+  if (
+    last === undefined ||
+    now - last.at < config.cacheTtlMs ||
+    last.tokens < MIN_CONTEXT_TOKENS
+  )
+    return;
+  idle.isColdHandled = true;
+  await buildHandoff($, key, now);
+};
+
+// The person's first prompt after a watched gap went cold, in a session that
+// stayed open: no session.start comes, so the prompt starts the rebuild.
+const isColdPrompt = async ($: EngineInterface) =>
+  config.coldAction !== "off" &&
+  idle.isArmed &&
+  !idle.isInTurn &&
+  idle.lastTurnEndAt !== undefined &&
+  (await $.clock.now()) >= coldAt(idle.lastTurnEndAt);
+
+const HOLD_REASON =
+  "cache-handoff is building a handoff from the transcript; this prompt comes back once it is ready.";
+
 const handoffIfDue = async ($: EngineInterface, now: number) => {
   if (
     !idle.isArmed ||
@@ -374,9 +656,8 @@ const actIfCold = async ($: EngineInterface, now: number) => {
   )
     return;
   if (idle.lastTurnEndAt === undefined) return;
-  const coldAt =
-    Math.max(idle.lastTurnEndAt, idle.forkedAt ?? 0) + config.cacheTtlMs;
-  if (now < coldAt) return;
+  const coldTime = coldAt(idle.lastTurnEndAt);
+  if (now < coldTime) return;
   idle.isColdHandled = true;
   const key = storeKey(await $.session.id());
   const stored = await readStored($, key);
@@ -390,16 +671,39 @@ const actIfCold = async ($: EngineInterface, now: number) => {
       );
     }
   }
-  showNotice($, coldNotice(coldAt, stored));
+  showNotice($, coldNotice(coldTime, stored));
 };
 
-const errorText = (error: unknown) =>
-  error instanceof Error ? error.message : String(error);
+// A gap past the TTL that ended with no handoff, notice or log line leaves its
+// reason in the transcript, so a silent miss can be traced afterwards.
+const reportSilentGap = ($: EngineInterface, now: number) => {
+  if (idle.lastTurnEndAt === undefined) return;
+  const gapMs = now - idle.lastTurnEndAt;
+  if (gapMs < config.cacheTtlMs) return;
+  const why = idle.isInTurn
+    ? "the previous turn never completed"
+    : idle.isArmed
+      ? !config.isWarmHandoff
+        ? config.coldAction === "off"
+          ? "coldAction off"
+          : "the turn did not start from the person's prompt"
+        : `still armed, last poll ${Math.round((now - lastPollAt) / MINUTE_MS)} minutes ago`
+      : idle.skipReason;
+  if (why !== undefined)
+    $.ui.log(
+      `cache-handoff: ${Math.round(gapMs / MINUTE_MS)} minute idle gap, no handoff: ${why}`,
+    );
+};
 
 const poll = async ($: EngineInterface) => {
   const now = await $.clock.now();
   lastPollAt = now;
-  if (idle.isInTurn || idle.isWriting || idle.lastTurnEndAt === undefined)
+  if (
+    !config.isWarmHandoff ||
+    idle.isInTurn ||
+    idle.isWriting ||
+    idle.lastTurnEndAt === undefined
+  )
     return;
   await handoffIfDue($, now);
   await actIfCold($, now);
@@ -464,6 +768,7 @@ export const register: Register = (on, options) => {
   const action = options.coldAction;
   // 0.3.0 called the default new-session.
   config.coldAction = action === "notice" || action === "off" ? action : "new";
+  config.isWarmHandoff = options.warmHandoff === "on";
 
   on("session.start", async ($, e, next) => {
     config.cacheTtlMs = minutesToMs(
@@ -505,44 +810,95 @@ export const register: Register = (on, options) => {
       await carryHandoff($, key, stored, stored.fromSessionId);
     } else if (stored !== undefined) {
       // A session resumed after Claude Code closed before its cache went cold.
-      showNotice(
-        $,
-        `Handoff from ${dateTime(stored.writtenAt)} stored. Run /${config.command} now to continue from it.`,
-      );
+      offerStored($, stored);
+    } else if (config.coldAction !== "off") {
+      // After the hook, so a slow Haiku call does not hold up the start and
+      // /clear finds the session idle.
+      $.clock.after(0, () => {
+        void rebuildIfCold($, key).catch((error) =>
+          $.ui.log(
+            `cache-handoff: could not build a handoff: ${errorText(error)}`,
+          ),
+        );
+      });
     }
     return next(e);
   });
 
-  on("command.run", async ($, e, next) =>
-    e.command === config.command
-      ? {text: await handoffCommand($, e.args)}
-      : next(e),
+  // A matcher, so the mod's name does not label every other command's output.
+  on(
+    "command.run",
+    {command: ["handoff", "cache-handoff"]},
+    async ($, e, next) =>
+      e.command === config.command
+        ? {text: await handoffCommand($, e.args)}
+        : next(e),
   );
 
-  // The first prompt the person types in the new conversation opens with the
-  // handoff; a notification or a peer's message does not take it.
+  // The first prompt the person sends in the new conversation opens with the
+  // handoff, typed or relayed by a plugin as their own words (asUser, such as
+  // a phone bridge); a notification or a peer's message does not take it.
   on("prompt.submit", async ($, e, next) => {
-    if (idle.isWriting && !e.isMeta && e.origin.kind === "composer")
+    const isPerson =
+      e.origin.kind === "composer" ||
+      (e.origin.kind === "plugin" && e.origin.asUser === true);
+    if (idle.isWriting && !e.isMeta && isPerson)
       idle.isPromptedWhileWriting = true;
+    // A slash command passes, so /handoff, /clear and /exit still work.
+    if (
+      isPerson &&
+      !e.isMeta &&
+      e.command === undefined &&
+      idle.pendingHandoff === undefined
+    ) {
+      if (!idle.isRebuilding && (await isColdPrompt($))) {
+        idle.isArmed = false;
+        idle.isColdHandled = true;
+        idle.isRebuilding = true;
+        const now = await $.clock.now();
+        const key = storeKey(await $.session.id());
+        // After the hook, so /clear finds the session idle.
+        $.clock.after(0, () => {
+          void buildHandoff($, key, now).catch((error) =>
+            $.ui.log(
+              `cache-handoff: could not build a handoff: ${errorText(error)}`,
+            ),
+          );
+        });
+      }
+      if (idle.isRebuilding) {
+        idle.heldPrompts.push({
+          isRelayed: e.origin.kind === "plugin",
+          text: e.text,
+        });
+        return {
+          drop:
+            e.attachments === undefined || e.attachments.length === 0
+              ? HOLD_REASON
+              : `${HOLD_REASON} Its attachments are not kept, so add them again.`,
+        };
+      }
+    }
     if (
       idle.pendingHandoff === undefined ||
       e.command !== undefined ||
       e.isMeta ||
-      e.origin.kind !== "composer"
+      !isPerson
     ) {
       return next(e);
     }
-    const text = `${idle.pendingHandoff}\n\n${e.text}`;
-    if (idle.pendingKey !== undefined) await $.store.delete(idle.pendingKey);
-    idle.pendingHandoff = undefined;
-    idle.pendingKey = undefined;
-    return next({...e, text});
-  }).catch((_$, e, next) => next(e));
+    return next({...e, text: await withPendingHandoff($, e.text)});
+  }).catch((_$, e, next) =>
+    // While Haiku writes, a broken hook must not let the prompt in.
+    !next.called && idle.isRebuilding ? {drop: HOLD_REASON} : next(e),
+  );
 
   // Turns raised while the handoff forks are the mod's own, never the person's.
   on("turn.start", async ($, e, next) => {
     if (e.agentId === undefined && !idle.isWriting) {
+      reportSilentGap($, await $.clock.now());
       idle.isInTurn = true;
+      idle.turnStarts += 1;
       // The person is back in this conversation: its handoff is moot.
       if (idle.pendingHandoff === undefined)
         await $.store.delete(storeKey(await $.session.id()));
@@ -560,13 +916,19 @@ export const register: Register = (on, options) => {
       idle.lastTurnEndAt = await $.clock.now();
       idle.forkedAt = undefined;
       idle.isFinished = false;
-      const tokens = (await $.session.usage()).context.tokens ?? 0;
+      const tokens = (await $.session.usage()).context.tokens;
       // On the 5m tier the cache is cold long before a handoff could be
       // written, so the mod sits that gap out too.
-      const isWatched =
-        !idle.isDisabled &&
-        tokens >= MIN_CONTEXT_TOKENS &&
-        (await readTier($)) !== "5m";
+      idle.skipReason = idle.isDisabled
+        ? "/handoff off"
+        : tokens === undefined
+          ? "context size unknown"
+          : tokens < MIN_CONTEXT_TOKENS
+            ? `context ${Math.round(tokens / 1000)}k tokens, under 50k`
+            : (await readTier($)) === "5m"
+              ? "5 minute cache tier"
+              : undefined;
+      const isWatched = idle.skipReason === undefined;
       // A gap the mod sits out ends quietly, with no notice at cold either.
       idle.isColdHandled = !isWatched;
       idle.isArmed = isWatched;
@@ -574,6 +936,18 @@ export const register: Register = (on, options) => {
     }
     return next(e);
   });
+
+  on("model.fork", async ($, e, next) => {
+    const at = await $.clock.now();
+    const result = await next(e);
+    const reply = result.value;
+    if (
+      reply?.isAnswered &&
+      reply.usage.cache_read_input_tokens >= MIN_CACHE_READ_TOKENS
+    )
+      idle.forkedAt = Math.max(idle.forkedAt ?? 0, at);
+    return result;
+  }).catch((_$, e, next) => next(e));
 
   on("classic.Stop", (_$, e, next) => {
     idle.transcriptPath = e.transcript_path;
