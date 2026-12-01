@@ -1067,6 +1067,18 @@ const typedPrompt = (text: string) => ({
   wait: false,
 });
 
+// The person pressing Enter: Claude Code empties the box and puts a prompt a
+// hook drops back in it.
+const typeInBox = async (
+  $: Parameters<TestBody>[0],
+  box: {text: string},
+  text: string,
+) => {
+  box.text = "";
+  const result = await $.prompt.submit(typedPrompt(text));
+  if (result.drop !== undefined) box.text = text;
+};
+
 test("forks no handoff at 54 minutes by default and does nothing at cold", async ($, on) => {
   const clock = mock.clock(on);
   const {forks, commands, statuses} = engine(on, cacheWrite("1h"));
@@ -1087,7 +1099,7 @@ test("the first prompt after a cold gap is held while Haiku writes the handoff, 
   await oneTurn($);
   await clock.advance(61 * MINUTE);
 
-  await $.prompt.submit(typedPrompt("go on"));
+  await typeInBox($, box, "go on");
   expect(prompts.length).toBe(0);
   await clock.advance(1);
   expect(completions.length).toBe(1);
@@ -1109,13 +1121,37 @@ test(
     });
     await oneTurn($);
     await clock.advance(61 * MINUTE);
-    await $.prompt.submit(typedPrompt("go on"));
+    await typeInBox($, box, "go on");
     await clock.advance(1);
     expect(commands.length).toBe(0);
     expect(prompts.length).toBe(0);
     expect(box.text).toBe("go on");
   },
 );
+
+test("Enter pressed again on the prompt put back while Haiku writes sends it once", async ($, on) => {
+  const clock = mock.clock(on);
+  let answer = (): void => undefined;
+  const completeGate = new Promise<void>((resolve) => {
+    answer = resolve;
+  });
+  const {box, prompts} = engine(on, cacheWrite("1h"), {
+    completeGate,
+    messages: resumed,
+  });
+  await oneTurn($);
+  await clock.advance(61 * MINUTE);
+  await typeInBox($, box, "go on");
+  await clock.advance(1);
+  await typeInBox($, box, "go on");
+  await typeInBox($, box, "go on, and test it");
+
+  answer();
+  await clock.advance(1);
+  expect(prompts.length).toBe(1);
+  expect(prompts[0]).toEndWith("go on, and test it");
+  expect(box.text).toBe("");
+});
 
 const passingGaps: [string, number, number][] = [
   ["a warm gap", 30 * MINUTE, 120_000],
@@ -1156,16 +1192,17 @@ test(
 for (const reply of ["api-error", {text: "NO_HANDOFF"}] as const) {
   test(`a held prompt is sent to the old conversation when Haiku gives ${reply === "api-error" ? "an API error" : "NO_HANDOFF"}`, async ($, on) => {
     const clock = mock.clock(on);
-    const {completions, commands, prompts} = engine(on, cacheWrite("1h"), {
+    const {box, completions, commands, prompts} = engine(on, cacheWrite("1h"), {
       completeReply: reply,
       messages: resumed,
     });
     await oneTurn($);
     await clock.advance(61 * MINUTE);
-    await $.prompt.submit(typedPrompt("go on"));
+    await typeInBox($, box, "go on");
     await clock.advance(1);
     expect(commands.length).toBe(0);
     expect(prompts).toEqual(["go on"]);
+    expect(box.text).toBe("");
     expect(completions.length).toBe(1);
   });
 }
@@ -1183,7 +1220,7 @@ test("prompts sent while a resume's handoff is written are held, slash commands 
   await resume($, clock);
   expect(commands.length).toBe(0);
 
-  await $.prompt.submit(typedPrompt("first"));
+  await typeInBox($, box, "first");
   await $.prompt.submit({
     origin: {asUser: true, kind: "plugin", name: "orregram"},
     text: "from the phone",
