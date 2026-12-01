@@ -29,9 +29,14 @@ test("verify-first follows up an answer that lists unchecked items", async ($, o
     await $.turn.complete({...answer, answer: "Not checked: x"} as never);
   }
   expect(prompts.length).toBe(6);
-  expect(prompts[0]).toContain("verify it now");
+  expect(prompts[0]).toContain("Verify it now");
   // A 2026-11-13 follow-up assigned four Jira tickets nobody asked for.
   expect(prompts[0]).toContain("stays in the list as a question");
+  // Week to 2026-11-30: follow-ups edited a Jira comment, messaged an agent and patched repo files to "verify".
+  expect(prompts[0]).toContain(
+    "do not edit repo files, even temporarily, and do not message other sessions",
+  );
+  expect(prompts[0]).toContain("If there is no list of unchecked items");
   // 20 of 76 follow-ups to a Vietnamese conversation were answered in English.
   expect(prompts[0]).toEndWith("not the language of this prompt.");
 });

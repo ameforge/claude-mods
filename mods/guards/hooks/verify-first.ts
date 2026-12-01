@@ -18,13 +18,19 @@ const LABEL = new RegExp(
   "im",
 );
 export const VERIFY_REASON =
-  "For each unchecked item, verify it now if a read-only or local action in this session can " +
-  "(read code, run tests or scripts locally, read-only MCP or DB query). Verifying means reading only: " +
-  "an item that is an action not yet done (assign, comment, update a ticket, commit, push) stays in " +
-  "the list as a question to the user. Never write to external " +
-  "systems, deploy, or access production to verify; for those, keep the item and ask the user one " +
-  "question. Then rewrite the list with only what remains and why. " +
-  "Reply in the language of the user's last message, not the language of this prompt.";
+  "For each unchecked item:\n" +
+  "- Verify it now if a read-only or local action in this session can: read code, run existing tests or " +
+  "scripts locally, read-only MCP or DB query. Put any helper script in the scratchpad.\n" +
+  "- Verifying means reading only: do not edit repo files, even temporarily, and do not message other " +
+  "sessions or agents.\n" +
+  "- An action not yet done (assign, comment, update a ticket, commit, push) stays in the list as a " +
+  "question to the user.\n" +
+  "- Never write to external systems, deploy, or access production to verify; for those, keep the item " +
+  "and ask the user one question.\n" +
+  "- If a check shows an earlier claim was wrong, correct it first.\n" +
+  "- Then rewrite the list with only what remains and why. If there is no list of unchecked items, say " +
+  "so in one line.\n" +
+  "- Reply in the language of the user's last message, not the language of this prompt.";
 
 export const listsUnchecked = (text: string) =>
   START.test(text) || LABEL.test(text);
