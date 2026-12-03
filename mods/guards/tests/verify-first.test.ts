@@ -37,6 +37,8 @@ test("verify-first follows up an answer that lists unchecked items", async ($, o
     "do not edit repo files, even temporarily, and do not message other sessions",
   );
   expect(prompts[0]).toContain("If there is no list of unchecked items");
+  // 2026-12-03: follow-ups opened with a re-check report and Checked/Remaining headings instead of continuing the answer.
+  expect(prompts[0]).toContain("as the next part of your previous answer");
   // 20 of 76 follow-ups to a Vietnamese conversation were answered in English.
   expect(prompts[0]).toEndWith("not the language of this prompt.");
 });

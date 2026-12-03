@@ -27,9 +27,11 @@ export const VERIFY_REASON =
   "question to the user.\n" +
   "- Never write to external systems, deploy, or access production to verify; for those, keep the item " +
   "and ask the user one question.\n" +
-  "- If a check shows an earlier claim was wrong, correct it first.\n" +
-  "- Then rewrite the list with only what remains and why. If there is no list of unchecked items, say " +
-  "so in one line.\n" +
+  "- If a check shows an earlier claim was wrong, open with the correction; if none was, say nothing about it.\n" +
+  "- Write to the user as the next part of your previous answer: no opener about this prompt or the checks, " +
+  "and no new Checked or Remaining headings. Give each verified result as a plain fact with how you checked " +
+  "it, then what remains and why, as a question where the user must act. If there is no list of unchecked " +
+  "items, say so in one line.\n" +
   "- Reply in the language of the user's last message, not the language of this prompt.";
 
 export const listsUnchecked = (text: string) =>
