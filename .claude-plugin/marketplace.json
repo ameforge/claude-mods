@@ -6,6 +6,7 @@
     {"name": "cache-handoff", "source": "./mods/cache-handoff"},
     {"name": "cache-keepalive", "source": "./mods/cache-keepalive"},
     {"name": "guards", "source": "./mods/guards"},
+    {"name": "orca-reload", "source": "./mods/orca-reload"},
     {"name": "port-guard", "source": "./mods/port-guard"},
     {
       "name": "property-tests",

@@ -1,0 +1,6 @@
+{
+  "author": {"name": "ame"},
+  "description": "/orca-reload resumes this session in a new Orca tab under the selected Claude profile, then closes this tab.",
+  "name": "orca-reload",
+  "version": "0.1.0"
+}
