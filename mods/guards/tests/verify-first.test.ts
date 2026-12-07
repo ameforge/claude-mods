@@ -20,16 +20,14 @@ test("verify-first follows up an answer that lists unchecked items", async ($, o
     "Done.\n\nNot checked:\n- the Windows path",
     "- **Not verified**: the CI run",
     "Những gì chưa kiểm tra: build trên CI",
-    "Mình vẫn chưa kiểm tra `computeFinancialModel` có dữ liệu category.",
-    "- Script có thể bỏ sót. Tôi chưa kiểm tra trường hợp này.",
-    "I didn't verify the Windows path.",
+    "Còn lại mình chưa kiểm tra:\n- `computeFinancialModel` có dữ liệu category",
   ]) {
     await $.turn.complete({...answer, answer: text} as never);
     // The follow-up's own answer ends the round.
     await $.turn.complete({...answer, answer: "Not checked: x"} as never);
   }
-  expect(prompts.length).toBe(6);
-  expect(prompts[0]).toContain("Verify it now");
+  expect(prompts.length).toBe(4);
+  expect(prompts[0]).toContain("Verify each unchecked item now");
   // A 2026-11-13 follow-up assigned four Jira tickets nobody asked for.
   expect(prompts[0]).toContain("stays in the list as a question");
   // Week to 2026-11-30: follow-ups edited a Jira comment, messaged an agent and patched repo files to "verify".
@@ -43,13 +41,17 @@ test("verify-first follows up an answer that lists unchecked items", async ($, o
   expect(prompts[0]).toEndWith("not the language of this prompt.");
 });
 
-test("verify-first leaves clean answers, subagents and interrupts alone", async ($, on) => {
+test("verify-first leaves clean answers, lone sentences, subagents and interrupts alone", async ($, on) => {
   const prompts = engine(on);
   for (const text of [
     "Done.\n\nNot checked: none",
     "The old hook printed not checked items too.",
     "Bạn hỏi mình chưa kiểm tra gì thì xem log.",
     "All green.",
+    // 2026-12-07: a follow-up after every passing "I didn't check X" felt like noise; only a labelled list fires now.
+    "I didn't verify the Windows path.",
+    "- Script có thể bỏ sót. Tôi chưa kiểm tra trường hợp này.",
+    "Mình vẫn chưa kiểm tra `computeFinancialModel` có dữ liệu category.",
   ]) {
     await $.turn.complete({...answer, answer: text} as never);
   }
