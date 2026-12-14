@@ -4,6 +4,22 @@
 
 export const SETTINGS_FILES = ["settings.json", "settings.local.json"];
 
+// The guards a repo switches off with "<guard>": "off". Claude Code ignores
+// pluginConfigs in a repo's .claude settings, so the mod reads it from
+// settings.local.json, which is never committed.
+export const repoOff = (text: string) => {
+  try {
+    const options: unknown =
+      JSON.parse(text).pluginConfigs?.["guards@amemods"]?.options;
+    if (typeof options !== "object" || options === null) return [];
+    return Object.entries(options)
+      .filter(([, value]) => value === "off")
+      .map(([name]) => name);
+  } catch {
+    return [];
+  }
+};
+
 const escapeRegex = (text: string) =>
   text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 

@@ -1,22 +1,29 @@
 // plain-md: markdown files carry no bold or italic. Only the text a Write or
-// Edit adds is read, with code fences and inline code left out.
+// Edit adds is read, with code fences and inline code left as they are.
 const MD_FILE = /\.md$/i;
-const FENCE = /^(```|~~~)[^\n]*\n[\s\S]*?^\1[^\n]*$/gm;
-const INLINE_CODE = /`[^`\n]*`/g;
+const CODE = /^(```|~~~)[^\n]*\n[\s\S]*?^\1[^\n]*$|`[^`\n]*`/gm;
 const EMPHASIS = [
-  /\*\*(?=\S)[^\n]*?\S\*\*/,
-  /__(?=\S)[^\n]*?\S__/,
-  /(?<![\w*\\])\*[^\s*](?:[^*\n]*[^\s*])?\*(?![\w*])/,
-  /(?<![\w\\/])_[^\s_](?:[^_\n]*[^\s_])?_(?![\w])/,
+  /\*\*(?=\S)([^\n]*?\S)\*\*/g,
+  /__(?=\S)([^\n]*?\S)__/g,
+  /(?<![\w*\\])\*([^\s*](?:[^*\n]*[^\s*])?)\*(?![\w*])/g,
+  /(?<![\w\\/])_([^\s_](?:[^_\n]*[^\s_])?)_(?![\w])/g,
 ];
-export const MD_REASON =
-  "Markdown files carry no bold or italic here: write the text plain, and use a heading, " +
-  "a list or `code` where the emphasis was.";
 
-export const hasEmphasis = (text: string) => {
-  const prose = text.replace(FENCE, "").replace(INLINE_CODE, "");
-  return EMPHASIS.some((re) => re.test(prose));
+const unwrap = (prose: string) =>
+  EMPHASIS.reduce((text, re) => text.replace(re, "$1"), prose);
+
+const toPlainMd = (text: string) => {
+  let out = "";
+  let at = 0;
+  for (const code of text.matchAll(CODE)) {
+    out += unwrap(text.slice(at, code.index)) + code[0];
+    at = code.index + code[0].length;
+  }
+  return out + unwrap(text.slice(at));
 };
 
-export const breaksPlainMd = (path: string, text: string) =>
-  MD_FILE.test(path) && hasEmphasis(text);
+export const plainMd = (path: string, text: string) => {
+  if (!MD_FILE.test(path)) return undefined;
+  const plain = toPlainMd(text);
+  return plain === text ? undefined : plain;
+};

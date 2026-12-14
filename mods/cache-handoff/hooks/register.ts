@@ -66,7 +66,7 @@ const idle = {
   // plugin's such as cache-keepalive's: the cache goes cold one TTL after the
   // later of this and the last turn.
   forkedAt: undefined as number | undefined,
-  heldPrompts: [] as {text: string; isRelayed: boolean}[],
+  heldPrompts: [] as {text: string; isRelayed: boolean; hasMedia: boolean}[],
   isArmed: false,
   isColdHandled: false,
   isDisabled: false,
@@ -488,17 +488,21 @@ const withPendingHandoff = async ($: EngineInterface, text: string) => {
 
 // Prompts held while Haiku wrote are sent again, so one Enter is enough. Only
 // with a handoff offered (notice) does a typed one go back to the box, so the
-// person can pick /handoff now over the old conversation.
+// person can pick /handoff now over the old conversation, and one that had an
+// image or file, which a resend would lose, so the person adds it again.
 const returnHeldPrompts = async (
   $: EngineInterface,
   isHandoffOffered: boolean,
 ) => {
   const held = idle.heldPrompts;
   idle.heldPrompts = [];
-  const toBox = isHandoffOffered ? held.filter((p) => !p.isRelayed) : [];
+  const toBox = held.filter(
+    (p) => !p.isRelayed && (isHandoffOffered || p.hasMedia),
+  );
+  const sent = held.filter((p) => !toBox.includes(p));
   // The mod's own submit skips its own prompt.submit hook, so it carries the
   // handoff here.
-  for (const prompt of held.filter((p) => !toBox.includes(p)))
+  for (const prompt of sent)
     void $.prompt
       .submit({asUser: true, text: await withPendingHandoff($, prompt.text)})
       .catch((error) =>
@@ -506,15 +510,20 @@ const returnHeldPrompts = async (
           `cache-handoff: could not send the held prompt again: ${errorText(error)}`,
         ),
       );
-  const typed = toBox.map((p) => p.text).join("\n\n");
-  if (typed === "") return;
+  // The engine puts a dropped prompt back in the box: one sent again comes out
+  // of it, so the next Enter does not send it twice.
   const box = await $.prompt.read();
-  if (box.text.includes(typed)) return;
-  const filled = await $.prompt.fill({
-    text: box.text.trim() === "" ? typed : `${typed}\n\n${box.text}`,
-  });
+  const draft = sent.some(
+    (p) => !p.isRelayed && p.text.trim() === box.text.trim(),
+  )
+    ? ""
+    : box.text;
+  const typed = toBox.filter((p) => !draft.includes(p.text)).map((p) => p.text);
+  const text = [...typed, ...(draft.trim() === "" ? [] : [draft])].join("\n\n");
+  if (text === box.text) return;
+  const filled = await $.prompt.fill({text});
   if (!filled.isFilled)
-    $.ui.log(`cache-handoff: could not put the held prompt back:\n\n${typed}`);
+    $.ui.log(`cache-handoff: could not update the prompt box to:\n\n${text}`);
 };
 
 // Haiku writes the handoff from the transcript, never the session's model,
@@ -613,7 +622,10 @@ const isColdPrompt = async ($: EngineInterface) =>
   (await $.clock.now()) >= coldAt(idle.lastTurnEndAt);
 
 const HOLD_REASON =
-  "cache-handoff is building a handoff from the transcript; this prompt comes back once it is ready.";
+  "cache-handoff is building a handoff from the transcript and takes this prompt on once it is ready; no need to send it again.";
+
+const HOLD_MEDIA_REASON =
+  "cache-handoff is building a handoff from the transcript. Its attachments are not kept, so this prompt comes back to the box once the handoff is ready: add them again and send it.";
 
 const handoffIfDue = async ($: EngineInterface, now: number) => {
   if (
@@ -867,15 +879,18 @@ export const register: Register = (on, options) => {
         });
       }
       if (idle.isRebuilding) {
-        idle.heldPrompts.push({
-          isRelayed: e.origin.kind === "plugin",
-          text: e.text,
-        });
+        const isRelayed = e.origin.kind === "plugin";
+        const hasMedia = (e.attachments?.length ?? 0) > 0;
+        // Enter pressed again on the prompt the engine put back, edited or
+        // not, replaces it.
+        idle.heldPrompts = [
+          ...idle.heldPrompts.filter(
+            (p) => p.isRelayed || isRelayed || !e.text.includes(p.text),
+          ),
+          {hasMedia, isRelayed, text: e.text},
+        ];
         return {
-          drop:
-            e.attachments === undefined || e.attachments.length === 0
-              ? HOLD_REASON
-              : `${HOLD_REASON} Its attachments are not kept, so add them again.`,
+          drop: hasMedia ? HOLD_MEDIA_REASON : HOLD_REASON,
         };
       }
     }

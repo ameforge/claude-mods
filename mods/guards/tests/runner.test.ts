@@ -1,5 +1,6 @@
 import {expect, test} from "claude-code/testing";
 
+const LAB = "D:/ws/lab";
 const WORK = "D:/ws/work";
 const ALL =
   "rg-only no-credit private-terms git-preview stage-guard git-ask plain-md no-bullet";
@@ -56,3 +57,32 @@ test("a dialog that fails counts as Cancel", async ($, on) => {
   expect(result.deny).toContain("Declined");
   expect(ran).toEqual([]);
 });
+
+test(
+  "a guard stands aside in a repo whose settings.local.json sets it to off",
+  {options: {labOwners: "labowner", privateTerms: "ABC"}},
+  async ($, on) => {
+    let settings = "{}";
+    on("tool.call", () => ({result: "ok"}) as never);
+    on("session.cwd", () => ({value: LAB}) as never);
+    on("fs.read", (_$, e) => {
+      if (!e.path.endsWith("settings.local.json")) throw new Error(e.path);
+      return {value: settings} as never;
+    });
+    on("process.run", () => {
+      const stdout = "git@github.com:labowner/notes.git\n";
+      return {value: {exitCode: 0, stderr: "", stdout}} as never;
+    });
+    const write = () =>
+      $.tool.call({
+        content: "Fixes ABC-1.",
+        file_path: `${LAB}/a.md`,
+        tool: "Write",
+      });
+    expect((await write()).deny).toContain("private term");
+    settings = JSON.stringify({
+      pluginConfigs: {"guards@amemods": {options: {"private-terms": "off"}}},
+    });
+    expect((await write()).deny).toBeUndefined();
+  },
+);

@@ -1,11 +1,11 @@
 import type {EngineInterface, Register} from "claude-code";
-import {allowRules, isAllowed, SETTINGS_FILES} from "./allowed";
+import {allowRules, isAllowed, repoOff, SETTINGS_FILES} from "./allowed";
 import {type Run, resolveDir} from "./command-line";
 import {GIT_REASON, labOrigin, needsGitAsk} from "./git-ask";
 import {PREVIEW_REASON, previewFiles, previewQuestion} from "./git-preview";
 import {BULLET_REASON, hasBullet} from "./no-bullet";
 import {CREDIT_REASON, commitOrPrDirs, hasCredit} from "./no-credit";
-import {breaksPlainMd, MD_REASON} from "./plain-md";
+import {plainMd} from "./plain-md";
 import {
   fileDir,
   leaksPrivate,
@@ -39,6 +39,17 @@ const allowedHere = async (
     ),
   );
   return isAllowed(command, allowRules(texts.map(String), tool));
+};
+
+// The off setting plus the guards the session folder switches off.
+const offHere = async ($: EngineInterface, off: Set<string>) => {
+  try {
+    const cwd = await $.session.cwd();
+    const text = await $.fs.read(`${cwd}/.claude/settings.local.json`);
+    return new Set([...off, ...repoOff(String(text))]);
+  } catch {
+    return off;
+  }
 };
 
 // What a guard decides: let the call on, deny it, or ask Run or Cancel first,
@@ -177,13 +188,14 @@ export const register: Register = (on, options) => {
   };
   // stage-guard: the paths this session wrote through Write or Edit.
   const written = new Set<string>();
-  const isOn = (guards: Guard[]) => guards.filter(([name]) => !off.has(name));
+  const isOn = (offSet: Set<string>, guards: Guard[]) =>
+    guards.filter(([name]) => !offSet.has(name));
 
   on("tool.call", {tool: ["Bash", "PowerShell"]}, async ($, e, next) => {
     const {command, tool} = e;
     let allowed: Promise<boolean> | undefined;
     // shortcut: rg-only watches Bash only, as its README row says; add PowerShell if grep -r shows up there.
-    const guards = isOn([
+    const guards = isOn(await offHere($, off), [
       [
         "rg-only",
         () =>
@@ -210,12 +222,18 @@ export const register: Register = (on, options) => {
 
   on("tool.call", {tool: ["Write", "Edit"]}, async ($, e, next) => {
     const path = e.file_path;
-    const text = e.tool === "Write" ? e.content : e.new_string;
-    const guards = isOn([
-      [
-        "plain-md",
-        () => (breaksPlainMd(path, text) ? {deny: MD_REASON} : undefined),
-      ],
+    const offSet = await offHere($, off);
+    const added = e.tool === "Write" ? e.content : e.new_string;
+    // plain-md drops the markers instead of denying, so the write lands on the first try.
+    const plain = offSet.has("plain-md") ? undefined : plainMd(path, added);
+    const text = plain ?? added;
+    const call =
+      plain === undefined
+        ? e
+        : e.tool === "Write"
+          ? {...e, content: plain}
+          : {...e, new_string: plain};
+    const guards = isOn(offSet, [
       [
         "no-bullet",
         () => (hasBullet(text) ? {deny: BULLET_REASON} : undefined),
@@ -225,7 +243,7 @@ export const register: Register = (on, options) => {
     const denied = await runGuards($, guards, async () => false);
     if (denied) return denied;
     written.add(path);
-    return next(e);
+    return next(call);
   });
 
   // A main-loop answer that lists unchecked items gets one follow-up prompt;
@@ -235,7 +253,10 @@ export const register: Register = (on, options) => {
     const result = await next(e);
     if (e.agentId !== undefined || e.reason !== "answer") return result;
     if (isFollowingUp) isFollowingUp = false;
-    else if (!off.has("verify-first") && listsUnchecked(e.answer)) {
+    else if (
+      listsUnchecked(e.answer) &&
+      !(await offHere($, off)).has("verify-first")
+    ) {
       isFollowingUp = true;
       void $.prompt.submit({text: VERIFY_REASON});
     }
