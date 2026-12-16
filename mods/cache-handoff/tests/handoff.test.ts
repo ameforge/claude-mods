@@ -114,7 +114,7 @@ const engine = (
     return {value: {command: e.name}};
   });
   on("session.id", () => ({value: sessionId}));
-  on("session.cwd", () => ({value: "D:/ws/demo/.wt/ABC-1"}));
+  on("session.cwd", () => ({value: "D:/ws/demo/.wt/DEMO-1"}));
   on("session.root", () => ({value: "D:/ws/demo"}));
   on("session.usage", () => ({
     value: {
@@ -390,19 +390,22 @@ test(
 // A conversation handed off again keeps one stamp, whatever earlier
 // handoffs left on its title.
 for (const title of [
-  "ABC-303_20261015_150400",
-  "ABC-303_2026-10-15 13:04",
-  "ABC-303_20261015_150400_20261015_170400",
+  "DEMO-303_20261015_150400",
+  "DEMO-303_2026-10-15 13:04",
+  "DEMO-303_20261015_150400_20261015_170400",
 ]) {
   test(
     `replaces the stamp on "${title}" instead of adding another`,
     warm(),
     async ($, on) => {
       const clock = mock.clock(on);
-      const {commands} = engine(on, cacheWrite("1h"), {title});
+      const {commands} = engine(on, cacheWrite("1h"), {
+        title,
+        transcriptKeys: ["DEMO-303"],
+      });
       await oneTurn($);
       await clock.advance(2 * 60 * MINUTE);
-      expect(commands[1]).toMatch(/^rename ABC-303_\d{8}_\d{6}$/);
+      expect(commands[1]).toMatch(/^rename DEMO-303_\d{8}_\d{6}$/);
     },
   );
 }
@@ -755,12 +758,12 @@ test(
     const clock = mock.clock(on);
     const {commands} = engine(on, cacheWrite("1h"), {
       title: "block-company-login-decision_20261015_150400",
-      transcriptKeys: ["ABC-202"],
+      transcriptKeys: ["DEMO-202", "DEMO-202", "DEMO-202"],
     });
     await oneTurn($);
     await clock.advance(2 * 60 * MINUTE);
     expect(commands[0]).toBe("clear");
-    expect(commands[1]).toMatch(/^rename ABC-202_\d{8}_\d{6}$/);
+    expect(commands[1]).toMatch(/^rename DEMO-202_\d{8}_\d{6}$/);
   },
 );
 
@@ -773,35 +776,76 @@ const ticketCases: [string, EngineOptions, RegExp][] = [
     {
       title: "",
       transcriptKeys: [
-        "ABC-404",
-        "ABC-202",
+        "DEMO-404",
+        "DEMO-202",
         "UTF-8",
         "UTF-8",
         "UTF-8",
-        "ABC-202",
+        "DEMO-202",
+        "DEMO-202",
       ],
     },
-    /^rename ABC-202_\d{8}_\d{6}$/,
+    /^rename DEMO-202_\d{8}_\d{6}$/,
   ],
   [
     "the old name over a key only the instructions name",
-    {instructionKeys: ["ABC-505", "ABC-505"], transcriptKeys: []},
+    {instructionKeys: ["DEMO-505", "DEMO-505"], transcriptKeys: []},
     /^rename My work_\d{8}_\d{6}$/,
   ],
   [
     "the conversation's key over the git branch's",
-    {gitBranch: "fix/ABC-606", title: "", transcriptKeys: ["ABC-707"]},
-    /^rename ABC-707_\d{8}_\d{6}$/,
+    {
+      gitBranch: "fix/DEMO-606",
+      title: "",
+      transcriptKeys: ["DEMO-707", "DEMO-707", "DEMO-707"],
+    },
+    /^rename DEMO-707_\d{8}_\d{6}$/,
   ],
   [
     "the ticket over a test case id like P1-AP-03",
-    {title: "", transcriptKeys: ["P1-AP-03", "P1-AP-03", "ABC-202"]},
-    /^rename ABC-202_\d{8}_\d{6}$/,
+    {
+      title: "",
+      transcriptKeys: [
+        "P1-AP-03",
+        "P1-AP-03",
+        "DEMO-202",
+        "DEMO-202",
+        "DEMO-202",
+      ],
+    },
+    /^rename DEMO-202_\d{8}_\d{6}$/,
+  ],
+  [
+    "the subtask the handoff note names over the parent named more",
+    {
+      forkText: "**Ticket:** DEMO-8421\n\nhandoff body",
+      title: "",
+      transcriptKeys: ["DEMO-8111", "DEMO-8111", "DEMO-8111", "DEMO-8421"],
+    },
+    /^rename DEMO-8421_\d{8}_\d{6}$/,
+  ],
+  [
+    "the key named most when the note's key is not in the conversation",
+    {
+      forkText: "Ticket: DEMO-999\n\nhandoff body",
+      title: "",
+      transcriptKeys: ["DEMO-202", "DEMO-202", "DEMO-202"],
+    },
+    /^rename DEMO-202_\d{8}_\d{6}$/,
+  ],
+  [
+    "the old name when the note says no ticket",
+    {
+      forkText: "Ticket: none\n\nhandoff body",
+      title: "aws-saa-practice_20261129_105200",
+      transcriptKeys: ["DEMO-202", "DEMO-202", "DEMO-202"],
+    },
+    /^rename aws-saa-practice_\d{8}_\d{6}$/,
   ],
   [
     "the name typed with /rename over the ticket",
-    {title: "ABC-101", transcriptKeys: ["ABC-202", "ABC-202"]},
-    /^rename ABC-101_\d{8}_\d{6}$/,
+    {title: "DEMO-101", transcriptKeys: ["DEMO-202", "DEMO-202"]},
+    /^rename DEMO-101_\d{8}_\d{6}$/,
   ],
 ];
 for (const [name, options, expected] of ticketCases) {
@@ -1023,17 +1067,19 @@ for (const reply of ["api-error", "reject"] as const) {
   });
 }
 
-test("keeps nothing when Haiku says the work is finished", async ($, on) => {
-  const clock = mock.clock(on, {now: LAST_REPLY_AT + 20 * 60 * MINUTE});
-  const {statuses, store, commands} = engine(on, lastReply(80_000), {
-    completeReply: {text: "NO_HANDOFF"},
-    messages: resumed,
+for (const text of ["NO_HANDOFF", "**Ticket:** none\n\nNO_HANDOFF"]) {
+  test(`keeps nothing when Haiku says the work is finished: ${JSON.stringify(text)}`, async ($, on) => {
+    const clock = mock.clock(on, {now: LAST_REPLY_AT + 20 * 60 * MINUTE});
+    const {statuses, store, commands} = engine(on, lastReply(80_000), {
+      completeReply: {text},
+      messages: resumed,
+    });
+    await resume($, clock);
+    expect(statuses.at(-1)).toBeUndefined();
+    expect(store.size).toBe(0);
+    expect(commands.length).toBe(0);
   });
-  await resume($, clock);
-  expect(statuses.at(-1)).toBeUndefined();
-  expect(store.size).toBe(0);
-  expect(commands.length).toBe(0);
-});
+}
 
 test(
   "with coldAction notice the built handoff waits for /handoff now",

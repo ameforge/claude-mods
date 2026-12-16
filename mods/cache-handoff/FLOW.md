@@ -2,7 +2,7 @@
 
 How the mod behaves across one idle gap on the main session, with `coldAction` at its default, `new`, and `warmHandoff` at its default, `off`. Times count from the end of the last turn and assume the 1h cache tier.
 
-Status: 0.7.3 is implemented in `hooks/register.ts`, with the transcript naming in `hooks/naming.ts`, and passes its mock tests. The Haiku handoff and the held prompt have not run live yet.
+Status: 0.8.0 is implemented in `hooks/register.ts`, with the transcript naming in `hooks/naming.ts`, and passes its mock tests. The Haiku handoff and the held prompt have not run live yet.
 
 Live checks:
 
@@ -19,7 +19,8 @@ Live checks:
  [60m+]    you type a prompt         cold (one TTL after the later of the last turn and the
                                      latest fork that read the cache): the prompt is dropped
                                      and held, and the Haiku handoff starts (below)
- [+secs]   handoff ready (new)       name: the Jira key mentioned most, else the old conversation's name
+ [+secs]   handoff ready (new)       name: the typed name, else the note's Ticket: line, else the Jira key
+                                     mentioned most (3 or more), else the old conversation's name
                                      /clear  ->  new conversation
                                      /rename "<name>_YYYYMMDD_HHMMSS" (an unnamed one is first named by /rename)
                                      (a stamp from an earlier handoff is replaced, not stacked)
@@ -42,7 +43,7 @@ Two triggers start it, both only when no handoff is stored and `coldAction` is n
                  user and Claude text kept, each tool call and result on one line
  status line     building a handoff from the transcript
  Haiku           $.model.complete({model: "haiku", effort: "low", timeoutMs: 2 min})
-                 with HANDOFF_PROMPT
+                 with HANDOFF_PROMPT, whose first line is Ticket: KEY or Ticket: none
                  error, rejection, timeout or too long: notice, the session stays as it is
                  NO_HANDOFF: status cleared, nothing kept
                  a turn started meanwhile (a peer message, a background task): dropped

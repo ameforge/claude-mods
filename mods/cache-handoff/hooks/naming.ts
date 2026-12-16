@@ -76,22 +76,32 @@ const baseTitle = (title: string) => {
   return base;
 };
 
-// A ticket key in the name ("app-ticket-abc-101") becomes the whole base,
-// upper-cased: ABC-101.
+export const stampedTitle = (title: string, ms: number) =>
+  `${baseTitle(title)}_${titleStamp(ms)}`;
+
+// Upper-case KEY-123 shapes that are standards, licences or placeholders in
+// docs and test fixtures, not Jira tickets.
+const NOT_TICKET = /^(?:ABC|AGPL|CVE|GPL|HTTP|ISO|LGPL|PROJ|RFC|SHA|TLS|UTF)-/;
+
+// rg prefilter; KEY below decides. rg's default engine has no lookaround.
+const KEY_ROW = "[A-Z][A-Z0-9]+-[1-9]";
+
 // A Jira number never starts with 0, so a test case id like AP-03 is not one.
-// shortcut: any word-dash-number counts (utf-8 too), tighten if a name trips it.
-const TICKET_KEY = /(?<![a-z0-9])[a-z][a-z0-9]+-[1-9]\d*(?!\d)/i;
+// A key inside a longer word is not one either: a nonce like 62T8-2Tj, a voice
+// like vi_VN-25hours, the regex text a-zA-Z0-9 or a stamped KEY-1_20261216_.
+const KEY = /(?<![A-Za-z0-9_-])[A-Z][A-Z0-9]+-[1-9][0-9]*(?![A-Za-z0-9_])/g;
 
-export const stampedTitle = (title: string, ms: number) => {
-  const base = baseTitle(title);
-  const key = TICKET_KEY.exec(base)?.[0].toUpperCase();
-  return `${key ?? base}_${titleStamp(ms)}`;
-};
+// A ticket mentioned fewer times than this is a passing mention.
+const MIN_MENTIONS = 3;
 
-// Upper-case KEY-123 shapes that are standards, not Jira tickets.
-const NOT_TICKET = /^(?:CVE|HTTP|ISO|RFC|SHA|TLS|UTF)-/;
-
-const KEY = /[A-Z][A-Z0-9]+-[1-9][0-9]*/g;
+// Every string in a message, so a key at a line start is not glued to the
+// "n" of an escaped newline.
+const messageText = (value: unknown): string =>
+  typeof value === "string"
+    ? value
+    : typeof value === "object" && value !== null
+      ? Object.values(value).map(messageText).join("\n")
+      : "";
 
 // The message of a transcript row that is the conversation itself: prompts,
 // replies and tool results. Injected rows (CLAUDE.md attachments, request
@@ -104,51 +114,72 @@ const conversationText = (row: string) => {
     const entry = JSON.parse(row);
     return (entry.type === "user" || entry.type === "assistant") &&
       entry.isMeta !== true
-      ? JSON.stringify(entry.message ?? "")
+      ? messageText(entry.message)
       : undefined;
   } catch {
     return undefined;
   }
 };
 
-// The Jira key the conversation names most, the first seen on a tie: the
-// ticket the conversation is about.
+// How often the conversation names each Jira key, in first-seen order.
 // shortcut: any other upper-case KEY-123 counts too, extend NOT_TICKET if one wins.
-const transcriptTicket = async (io: TranscriptIo) => {
-  try {
-    const counts = new Map<string, number>();
-    for (const row of await transcriptRows(io, KEY.source)) {
-      const text = conversationText(row);
-      if (text === undefined) continue;
-      for (const [key] of text.matchAll(KEY)) {
-        if (!NOT_TICKET.test(key)) counts.set(key, (counts.get(key) ?? 0) + 1);
-      }
+const ticketCounts = async (io: TranscriptIo) => {
+  const counts = new Map<string, number>();
+  for (const row of await transcriptRows(io, KEY_ROW)) {
+    const text = conversationText(row);
+    if (text === undefined) continue;
+    for (const [key] of text.matchAll(KEY)) {
+      if (!NOT_TICKET.test(key)) counts.set(key, (counts.get(key) ?? 0) + 1);
     }
-    let ticket: string | undefined;
-    let most = 0;
-    for (const [key, count] of counts) {
-      if (count > most) {
-        ticket = key;
-        most = count;
-      }
-    }
-    return ticket;
-  } catch {
-    return undefined;
   }
+  return counts;
+};
+
+// The key named most, the first seen on a tie, if named often enough.
+const mostNamed = (counts: Map<string, number>) => {
+  let ticket: string | undefined;
+  let most = MIN_MENTIONS - 1;
+  for (const [key, count] of counts) {
+    if (count > most) {
+      ticket = key;
+      most = count;
+    }
+  }
+  return ticket;
+};
+
+const NO_TICKET = "NONE";
+
+// The "Ticket: KEY" or "Ticket: none" line a handoff note opens with, markup
+// around it allowed.
+const noteTicket = (note: string | undefined) =>
+  note
+    ?.match(/^[\s*_`#>-]*Ticket[\s*_`]*:[\s*_`]*([A-Za-z0-9-]+)/im)?.[1]
+    ?.toUpperCase();
+
+// A carried name shaped like a key must still be one the conversation names,
+// so a junk key such as Z0-9 or SAA-03 is not passed down every handoff.
+const isCarried = (title: string, counts: Map<string, number>) => {
+  const base = baseTitle(title);
+  return !/^[A-Z][A-Z0-9]*-\d+$/.test(base) || (counts.get(base) ?? 0) > 0;
 };
 
 // The name to stamp: the last name typed with /rename, which carries no stamp,
-// else the ticket the conversation names, else the session's stamped name;
+// else the ticket the handoff note names, else the ticket the conversation
+// names most (none when the note says none), else the session's stamped name;
 // /rename with no name lets Claude Code pick one when it has none of these.
 // shortcut: a name Claude Code picked looks typed too, so it also beats a later ticket.
-export const nameSession = async (io: TranscriptIo) => {
+export const nameSession = async (io: TranscriptIo, note?: string) => {
   const titles = await sessionTitles(io);
   const typed = titles.findLast((title) => baseTitle(title) === title);
   if (typed !== undefined) return typed;
-  const ticket = await transcriptTicket(io);
+  const counts = await ticketCounts(io).catch(() => new Map<string, number>());
+  const noted = noteTicket(note);
+  if (noted !== undefined && (counts.get(noted) ?? 0) > 0) return noted;
+  const ticket = noted === NO_TICKET ? undefined : mostNamed(counts);
   if (ticket !== undefined) return ticket;
-  if (titles.length > 0) return titles[titles.length - 1];
+  const last = titles.at(-1);
+  if (last !== undefined && isCarried(last, counts)) return last;
   try {
     await io.rename();
     return (await sessionTitles(io)).at(-1);

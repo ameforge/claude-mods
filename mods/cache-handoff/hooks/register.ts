@@ -26,6 +26,11 @@ const TIER_SCAN_ROWS = 400;
 const STORE_MAX_AGE_MS = 7 * 24 * 60 * MINUTE_MS;
 const STORE_PREFIX = "handoff:";
 const NO_HANDOFF = "NO_HANDOFF";
+
+// A model that opens with the Ticket: line HANDOFF_PROMPT asks for may still
+// mean the work is finished.
+const isFinished = (reply: string) =>
+  reply.replace(/^[\s*_`#>-]*Ticket\b.*\n?/i, "").trim() === NO_HANDOFF;
 // How long Haiku may take on a handoff before the held prompts go back.
 const REBUILD_TIMEOUT_MS = 2 * MINUTE_MS;
 
@@ -34,6 +39,8 @@ const HANDOFF_PROMPT = [
   "Write a handoff note so a fresh session can resume this work without the transcript.",
   "Cover: the goal, what is done, decisions made and why, files and paths touched,",
   "open questions, and the exact next step. Plain Markdown, at most 400 words, no preamble.",
+  "Open with one line, Ticket: KEY, naming the Jira ticket this session works on now, the most specific one (a subtask over its parent),",
+  "or Ticket: none when the work is not about a ticket.",
   `If the work is finished and nothing is left to resume, reply with exactly ${NO_HANDOFF} and nothing else.`,
 ].join(" ");
 
@@ -236,7 +243,7 @@ const writeHandoff = async ($: EngineInterface, now: number) => {
     return;
   }
   idle.forkedAt = now;
-  if (forked.text.trim() === NO_HANDOFF) {
+  if (isFinished(forked.text)) {
     idle.isFinished = true;
     $.ui.log("cache-handoff: the work is finished, no handoff kept");
     return;
@@ -286,7 +293,7 @@ const startFromHandoff = async (
   const oldId = await $.session.id();
   // Named before the clear, so the new conversation gets a name worth
   // recognising.
-  const title = await nameSession(await transcriptIo($));
+  const title = await nameSession(await transcriptIo($), stored.text);
   await $.command.run({command: "clear"});
   idle.transcriptPath = undefined;
   idle.lastTurnEndAt = undefined;
@@ -568,7 +575,7 @@ const buildHandoff = async ($: EngineInterface, key: string, now: number) => {
       );
       return;
     }
-    if (reply.text.trim() === NO_HANDOFF) {
+    if (isFinished(reply.text)) {
       clearNotice($);
       $.ui.log("cache-handoff: the work is finished, no handoff built");
       return;
