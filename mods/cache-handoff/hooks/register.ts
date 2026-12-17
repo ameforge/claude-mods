@@ -517,14 +517,15 @@ const returnHeldPrompts = async (
           `cache-handoff: could not send the held prompt again: ${errorText(error)}`,
         ),
       );
-  // The engine puts a dropped prompt back in the box: one sent again comes out
-  // of it, so the next Enter does not send it twice.
+  // Claude Code puts dropped prompts back one per line; take out those sent.
   const box = await $.prompt.read();
-  const draft = sent.some(
-    (p) => !p.isRelayed && p.text.trim() === box.text.trim(),
-  )
-    ? ""
-    : box.text;
+  const draft = sent
+    .filter((p) => !p.isRelayed)
+    .reduce(
+      (rest, p) =>
+        `\n${rest}\n`.replace(`\n${p.text.trim()}\n`, "\n").slice(1, -1),
+      box.text,
+    );
   const typed = toBox.filter((p) => !draft.includes(p.text)).map((p) => p.text);
   const text = [...typed, ...(draft.trim() === "" ? [] : [draft])].join("\n\n");
   if (text === box.text) return;

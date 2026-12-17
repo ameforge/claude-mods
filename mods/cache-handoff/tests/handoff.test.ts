@@ -1199,6 +1199,24 @@ test("Enter pressed again on the prompt put back while Haiku writes sends it onc
   expect(box.text).toBe("");
 });
 
+// Prompts queued during /compact are dropped back to back, each put back a line below.
+test("prompts held together all leave the box once sent again, and text typed since stays", async ($, on) => {
+  const clock = mock.clock(on);
+  const {box, prompts} = engine(on, cacheWrite("1h"), {messages: resumed});
+  await oneTurn($);
+  await clock.advance(61 * MINUTE);
+  for (const text of ["log work", "move to review", "comment on both"]) {
+    const result = await $.prompt.submit(typedPrompt(text));
+    if (result.drop !== undefined)
+      box.text = box.text === "" ? text : `${box.text}\n${text}`;
+  }
+  box.text += "\nand the PR";
+
+  await clock.advance(1);
+  expect(prompts.length).toBe(3);
+  expect(box.text).toBe("and the PR");
+});
+
 test("a held prompt with an image goes back to the box, and the next Enter carries the handoff", async ($, on) => {
   const clock = mock.clock(on);
   const {box, commands, prompts} = engine(on, cacheWrite("1h"), {
