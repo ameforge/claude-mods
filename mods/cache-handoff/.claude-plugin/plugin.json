@@ -2,7 +2,7 @@
   "author": {
     "name": "ame"
   },
-  "description": "Once an idle session's prompt cache has gone cold, has Haiku write a handoff from the transcript at the next prompt or resume, then opens a new conversation from it or pins a notice. The older handoff written before cold is a setting.",
+  "description": "When you come back to an idle session after its prompt cache has expired, Haiku writes a short handoff note and you continue in a fresh conversation that starts from it, so you don't pay to re-cache the whole transcript.",
   "name": "cache-handoff",
   "userConfig": {
     "coldAction": {

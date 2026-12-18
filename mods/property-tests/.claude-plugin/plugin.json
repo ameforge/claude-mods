@@ -1,6 +1,6 @@
 {
   "author": {"name": "ame"},
-  "description": "Write, review and triage property-based tests with fast-check, adapted from Trail of Bits (CC BY-SA 4.0).",
+  "description": "Claude writes fast-check tests that run your code on many generated inputs, reviews existing ones, and works out whether a failure is a real bug or a wrong test.",
   "name": "property-tests",
   "version": "0.1.0"
 }
