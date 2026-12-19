@@ -30,6 +30,11 @@ test("/whoami prints the session name from ListAgents", async ($, on) => {
   expect((await whoami($)).text).toBe("claude-mods-95");
 });
 
+test("/whoami prints a session name that has spaces", async ($, on) => {
+  engine(on, listed("Whoami session name lookup"));
+  expect((await whoami($)).text).toBe("Whoami session name lookup");
+});
+
 test("/whoami says so when ListAgents' text no longer matches", async ($, on) => {
   engine(on, "No other sessions are running.");
   expect((await whoami($)).text).toBe(
