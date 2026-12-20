@@ -2,7 +2,7 @@
 
 How the mod behaves across one idle gap on the main session, with `coldAction` at its default, `new`, and `warmHandoff` at its default, `off`. Times count from the end of the last turn and assume the 1h cache tier.
 
-Status: 0.8.1 is implemented in `hooks/register.ts`, with the transcript naming in `hooks/naming.ts`, and passes its mock tests. The Haiku handoff and the held prompt have not run live yet.
+Status: 0.8.2 is implemented in `hooks/register.ts`, with the transcript naming in `hooks/naming.ts`, and passes its mock tests. The Haiku handoff and the held prompt have not run live yet.
 
 Live checks:
 
@@ -30,6 +30,8 @@ Live checks:
 ```
 
 Nothing runs on a timer at cold. The mod waits for the person's prompt, so a conversation nobody comes back to costs nothing. With no timer at cold there is no reminder either: the status line that the handoff is being built is the first thing the person sees.
+
+A `/clear` the person types ends the gap: its `session.end` (reason `clear`) disarms the mod and drops a handoff still waiting for the new conversation's first prompt, so the conversation after it starts unrelated, with no Haiku call. The mod's own `/clear` is told apart by the conversation it ends.
 
 ## The Haiku handoff
 
@@ -135,6 +137,7 @@ flowchart TD
 | New conversation                    | `$.command.run` for `clear` and `rename`                                             | none                                                                                                                                                                      |
 | Carry the handoff                   | `prompt.submit` hook, the person's prompts only                                      | none                                                                                                                                                                      |
 | Command                             | `$.command.register`, `command.run` hook                                             | none                                                                                                                                                                      |
+| A `/clear` the person types         | `session.end` hook                                                                   | none                                                                                                                                                                      |
 | Reminder                            | `$.ui.status`                                                                        | none                                                                                                                                                                      |
 
 ## Limits

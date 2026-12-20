@@ -88,6 +88,9 @@ const idle = {
   isRebuilding: false,
   isWriting: false,
   lastTurnEndAt: undefined as number | undefined,
+  // The conversation the mod's own /clear ends, whose session.end is no
+  // person's /clear.
+  modClearedId: undefined as string | undefined,
   // The handoff the next typed prompt of the new conversation carries, and
   // the store key it came from.
   pendingHandoff: undefined as string | undefined,
@@ -282,6 +285,12 @@ const showNotice = ($: EngineInterface, text: string) => {
   $.ui.status(text);
 };
 
+const endGap = () => {
+  idle.transcriptPath = undefined;
+  idle.lastTurnEndAt = undefined;
+  idle.isArmed = false;
+};
+
 // Swaps the cold conversation for a new one that the handoff opens, named
 // after the old one, so the next prompt caches the handoff, not the transcript.
 const startFromHandoff = async (
@@ -294,10 +303,9 @@ const startFromHandoff = async (
   // Named before the clear, so the new conversation gets a name worth
   // recognising.
   const title = await nameSession(await transcriptIo($), stored.text);
+  idle.modClearedId = oldId;
   await $.command.run({command: "clear"});
-  idle.transcriptPath = undefined;
-  idle.lastTurnEndAt = undefined;
-  idle.isArmed = false;
+  endGap();
   // Kept under the new conversation's id, so a Claude Code restarted before
   // its first prompt still shows and carries the handoff.
   const newKey = storeKey(await $.session.id());
@@ -970,6 +978,17 @@ export const register: Register = (on, options) => {
     )
       idle.forkedAt = Math.max(idle.forkedAt ?? 0, at);
     return result;
+  }).catch((_$, e, next) => next(e));
+
+  // A /clear the person types opens an unrelated conversation: the old gap and
+  // any handoff waiting for a first prompt end with it.
+  on("session.end", (_$, e, next) => {
+    if (e.reason === "clear" && e.sessionId !== idle.modClearedId) {
+      endGap();
+      idle.pendingHandoff = undefined;
+      idle.pendingKey = undefined;
+    }
+    return next(e);
   }).catch((_$, e, next) => next(e));
 
   on("classic.Stop", (_$, e, next) => {

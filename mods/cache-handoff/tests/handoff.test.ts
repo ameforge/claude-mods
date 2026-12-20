@@ -95,6 +95,7 @@ const engine = (
     return next(e);
   });
   on("session.start", (_$, e) => ({cwd: e.cwd}));
+  on("session.end", (_$, e) => ({sessionId: e.sessionId}));
   on("turn.start", (_$, e) => ({turnId: e.turnId}));
   on("turn.complete", (_$, e) => ({text: e.answer}));
   on("prompt.submit", (_$, e) => {
@@ -1329,3 +1330,49 @@ test("prompts sent while a resume's handoff is written are held, slash commands 
   expect(prompts[1]).toEndWith("first");
   expect(prompts[2]).toBe("from the phone");
 });
+
+// The person typing /clear: the command runs, then the session it ends ends.
+const typeClear = async ($: Parameters<TestBody>[0], sessionId: string) => {
+  await $.command.run({...typed, args: "", command: "clear"});
+  await $.session.end({reason: "clear", resume: {id: sessionId}, sessionId});
+};
+
+test("a /clear typed after a cold gap opens an unrelated conversation with no handoff", async ($, on) => {
+  const clock = mock.clock(on);
+  const {completions, commands, logs, prompts} = engine(on, cacheWrite("1h"), {
+    messages: resumed,
+  });
+  await oneTurn($);
+  await clock.advance(61 * MINUTE);
+  await typeClear($, "session-1");
+  await $.prompt.submit(typedPrompt("other work"));
+  expect(prompts).toEqual(["other work"]);
+  await clock.advance(1);
+  expect(completions.length).toBe(0);
+  expect(commands).toEqual(["clear"]);
+  expect(logs).toEqual([]);
+});
+
+test(
+  "a /clear typed after the switch drops the handoff, and the mod's own clear ending late keeps it",
+  warm(),
+  async ($, on) => {
+    const clock = mock.clock(on);
+    const {commands, prompts} = engine(on, cacheWrite("1h"));
+    await oneTurn($);
+    await clock.advance(115 * MINUTE);
+    expect(commands[0]).toBe("clear");
+
+    await $.session.end({
+      reason: "clear",
+      resume: {id: "session-1"},
+      sessionId: "session-1",
+    });
+    const shown = await $.command.run({...typed, args: "", command: "handoff"});
+    expect(shown.text).toContain("handoff body");
+
+    await typeClear($, "session-2");
+    await $.prompt.submit(typedPrompt("other work"));
+    expect(prompts).toEqual(["other work"]);
+  },
+);
