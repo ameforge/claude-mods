@@ -501,6 +501,20 @@ const withPendingHandoff = async ($: EngineInterface, text: string) => {
   return carried;
 };
 
+const withoutLine = (text: string, prompt: {text: string}) =>
+  `\n${text}\n`.replace(`\n${prompt.text.trim()}\n`, "\n").slice(1, -1);
+
+// Claude Code puts a dropped prompt back in the box; the mod keeps its own copy.
+const takeOutOfBox = async (
+  $: EngineInterface,
+  held: (typeof idle.heldPrompts)[number],
+) => {
+  const box = await $.prompt.read();
+  if (!idle.heldPrompts.includes(held)) return;
+  const text = withoutLine(box.text, held);
+  if (text !== box.text) await $.prompt.fill({text});
+};
+
 // Prompts held while Haiku wrote are sent again, so one Enter is enough. Only
 // with a handoff offered (notice) does a typed one go back to the box, so the
 // person can pick /handoff now over the old conversation, and one that had an
@@ -527,13 +541,7 @@ const returnHeldPrompts = async (
       );
   // Claude Code puts dropped prompts back one per line; take out those sent.
   const box = await $.prompt.read();
-  const draft = sent
-    .filter((p) => !p.isRelayed)
-    .reduce(
-      (rest, p) =>
-        `\n${rest}\n`.replace(`\n${p.text.trim()}\n`, "\n").slice(1, -1),
-      box.text,
-    );
+  const draft = sent.filter((p) => !p.isRelayed).reduce(withoutLine, box.text);
   const typed = toBox.filter((p) => !draft.includes(p.text)).map((p) => p.text);
   const text = [...typed, ...(draft.trim() === "" ? [] : [draft])].join("\n\n");
   if (text === box.text) return;
@@ -636,6 +644,23 @@ const isColdPrompt = async ($: EngineInterface) =>
   !idle.isInTurn &&
   idle.lastTurnEndAt !== undefined &&
   (await $.clock.now()) >= coldAt(idle.lastTurnEndAt);
+
+const startRebuild = async ($: EngineInterface) => {
+  idle.isArmed = false;
+  idle.isColdHandled = true;
+  idle.isRebuilding = true;
+  const now = await $.clock.now();
+  const key = storeKey(await $.session.id());
+  // After the hook, so /clear finds the session idle.
+  $.clock.after(0, () => {
+    void buildHandoff($, key, now).catch((error) =>
+      $.ui.log(`cache-handoff: could not build a handoff: ${errorText(error)}`),
+    );
+  });
+};
+
+const COMPACT_SKIP_REASON =
+  "cache-handoff: the cache is cold, so Haiku writes a handoff instead of a full-price compaction";
 
 const HOLD_REASON =
   "cache-handoff is building a handoff from the transcript and takes this prompt on once it is ready; no need to send it again.";
@@ -879,32 +904,27 @@ export const register: Register = (on, options) => {
       e.command === undefined &&
       idle.pendingHandoff === undefined
     ) {
-      if (!idle.isRebuilding && (await isColdPrompt($))) {
-        idle.isArmed = false;
-        idle.isColdHandled = true;
-        idle.isRebuilding = true;
-        const now = await $.clock.now();
-        const key = storeKey(await $.session.id());
-        // After the hook, so /clear finds the session idle.
-        $.clock.after(0, () => {
-          void buildHandoff($, key, now).catch((error) =>
-            $.ui.log(
-              `cache-handoff: could not build a handoff: ${errorText(error)}`,
-            ),
-          );
-        });
-      }
+      if (!idle.isRebuilding && (await isColdPrompt($))) await startRebuild($);
       if (idle.isRebuilding) {
         const isRelayed = e.origin.kind === "plugin";
         const hasMedia = (e.attachments?.length ?? 0) > 0;
         // Enter pressed again on the prompt the engine put back, edited or
         // not, replaces it.
+        const held = {hasMedia, isRelayed, text: e.text};
         idle.heldPrompts = [
           ...idle.heldPrompts.filter(
             (p) => p.isRelayed || isRelayed || !e.text.includes(p.text),
           ),
-          {hasMedia, isRelayed, text: e.text},
+          held,
         ];
+        if (!isRelayed)
+          $.clock.after(0, () => {
+            void takeOutOfBox($, held).catch((error) =>
+              $.ui.log(
+                `cache-handoff: could not empty the prompt box: ${errorText(error)}`,
+              ),
+            );
+          });
         return {
           drop: hasMedia ? HOLD_MEDIA_REASON : HOLD_REASON,
         };
@@ -989,6 +1009,23 @@ export const register: Register = (on, options) => {
       idle.pendingKey = undefined;
     }
     return next(e);
+  }).catch((_$, e, next) => next(e));
+
+  // A /compact on a cold cache would re-read the whole transcript at full price.
+  on("session.compact", async ($, e, next) => {
+    const isMain = e.agentId === undefined && e.trigger !== "precompute";
+    if (
+      isMain &&
+      e.trigger === "manual" &&
+      (idle.isRebuilding || (await isColdPrompt($)))
+    ) {
+      if (!idle.isRebuilding) await startRebuild($);
+      return {skip: COMPACT_SKIP_REASON};
+    }
+    // A compaction has already paid to read the cold transcript, so its gap needs no handoff.
+    const result = await next(e);
+    if (isMain && result.messages !== undefined) endGap();
+    return result;
   }).catch((_$, e, next) => next(e));
 
   on("classic.Stop", (_$, e, next) => {

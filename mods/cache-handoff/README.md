@@ -81,15 +81,12 @@ CACHE_HANDOFF_TTL_MIN=3 CACHE_HANDOFF_LEAD_MIN=1 claude
 ## Good to know
 
 - A handoff costs one Haiku call over the filtered transcript, only when you come back to a cold conversation.
-- A prompt held while Haiku writes is sent again on its own, and Claude Code shows it back in the box meanwhile; you do not need to send it again, and the box is emptied once it goes out. A prompt with an image or file is not sent again, since its attachments are not kept: it stays in the box, so add them again and press Enter, and it carries the handoff.
+- A prompt held while Haiku writes leaves the box when you press Enter, as any prompt does, and is sent again on its own once the handoff is ready, so you do not need to send it again. A prompt with an image or file is not sent again, since its attachments are not kept: it comes back to the box once the handoff is ready, so add them again and press Enter, and it carries the handoff.
 - Only your own prompt takes the handoff: one you type, or one a plugin relays as your words with `asUser`, such as a message from your phone. Messages from other sessions and other plugin prompts pass through unchanged. If one of those starts a turn while Haiku writes, the old conversation is cached again anyway, so the handoff is dropped.
 - A `/clear` you type yourself starts an unrelated conversation: the mod stops watching the old one's idle gap, writes no handoff, and drops one still waiting for the first prompt.
+- A `/compact` you type on a cold conversation would read the whole transcript again at full price, so the mod skips it and has Haiku write the handoff instead, as your next prompt would have. Text after `/compact` is not passed on. A `/compact` typed while Haiku writes is skipped the same way. If Haiku fails or finds the work finished, nothing replaces the skipped compaction, so type `/compact` again and it runs. A compaction that does run, on a warm cache or started by a plugin, ends the idle gap, so your next prompt goes to the compacted conversation with no handoff.
 - The new conversation does not inherit the old one's todo list, permissions granted during that session, or background tasks.
 - A handoff kept with `coldAction` at `notice` is dropped after 7 days if nobody comes back for it. If Claude Code restarts after the switch but before your first prompt, the new conversation shows the handoff again and your first prompt still carries it.
 - The handoff is kept in the mod's own local storage inside Claude Code. Apart from the Haiku call, nothing is sent anywhere else.
 - When you come back after the cache went cold and the mod wrote nothing and said nothing, it adds one dim line to the conversation saying why, such as `cache-handoff: 180 minute idle gap, no handoff: context 20k tokens, under 50k`. The model does not see it.
 - The mod reads the session transcript with `rg` (ripgrep) to find the cache tier, the last reply, the conversation name and its ticket, on Windows, macOS and Linux alike. Without `rg` on PATH it reads the whole file instead, which works only up to 4 MiB.
-
-## More detail
-
-[FLOW.md](FLOW.md) has the full decision flow, the API each step uses, and the live test record.
