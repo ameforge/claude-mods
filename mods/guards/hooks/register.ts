@@ -1,20 +1,23 @@
 import type {EngineInterface, Register} from "claude-code";
 import {allowRules, isAllowed, repoOff, SETTINGS_FILES} from "./allowed";
+import {ASK_REASON, asksMany} from "./ask-first";
+import {BIG_OUTPUT, bigOutputNote} from "./big-output";
 import {type Run, resolveDir} from "./command-line";
 import {GIT_REASON, labOrigin, needsGitAsk} from "./git-ask";
 import {PREVIEW_REASON, previewFiles, previewQuestion} from "./git-preview";
-import {BULLET_REASON, hasBullet} from "./no-bullet";
+import {BULLET_REASON, hasBullet, unbullet} from "./no-bullet";
 import {CREDIT_REASON, commitOrPrDirs, hasCredit} from "./no-credit";
 import {plainMd} from "./plain-md";
 import {
   fileDir,
   leaksPrivate,
-  PRIVATE_REASON,
   privateTermPattern,
   repoLeaks,
   repoReason,
+  termReason,
   termWords,
 } from "./private-terms";
+import {errorKey, REPEAT_NOTE} from "./repeat-error";
 import {isRecursiveGrep, RG_REASON} from "./rg-only";
 import {
   dirtyFiles,
@@ -147,7 +150,8 @@ const commitLeaks = async ($: EngineInterface, command: string, g: Guarded) => {
 // A commit message or PR text holding a private term, or a commit or push that
 // would publish one from the repo's files: the deny, or undefined.
 const gitLeaks = async ($: EngineInterface, command: string, g: Guarded) => {
-  if (await commitLeaks($, command, g)) return {deny: PRIVATE_REASON};
+  if (await commitLeaks($, command, g))
+    return {deny: termReason(command, g.terms)};
   const places = await repoLeaks(
     (argv) => $.process.run(argv),
     command,
@@ -173,7 +177,7 @@ const fileLeaks = async (
     g.terms,
     g.lab,
   ))
-    ? {deny: PRIVATE_REASON}
+    ? {deny: termReason(text, g.terms)}
     : undefined;
 
 export const register: Register = (on, options) => {
@@ -190,6 +194,38 @@ export const register: Register = (on, options) => {
   const written = new Set<string>();
   const isOn = (offSet: Set<string>, guards: Guard[]) =>
     guards.filter(([name]) => !offSet.has(name));
+  // repeat-error: how often each failure came back in this session.
+  const failures = new Map<string, number>();
+  const failedAgain = (key: string) => {
+    const count = (failures.get(key) ?? 0) + 1;
+    failures.set(key, count);
+    return count >= 2;
+  };
+
+  // Registered first, so it is the outermost hook and reads every result,
+  // the denies of the guards below included. A deny carries no context, so
+  // repeat-error adds its note to the deny text.
+  on("tool.call", async ($, e, next) => {
+    const result = await next(e);
+    const failure =
+      result.deny ?? (result.isError ? (result.text ?? "") : undefined);
+    const repeated =
+      failure !== undefined &&
+      failedAgain(errorKey(e.tool, failure)) &&
+      !(await offHere($, off)).has("repeat-error");
+    if (result.deny !== undefined)
+      return repeated ? {deny: `${result.deny}\n\n${REPEAT_NOTE}`} : result;
+    const size = result.text?.length ?? 0;
+    const notes = [
+      ...(repeated ? [REPEAT_NOTE] : []),
+      ...(size > BIG_OUTPUT && !(await offHere($, off)).has("big-output")
+        ? [bigOutputNote(size)]
+        : []),
+    ];
+    return notes.length
+      ? {...result, context: [...(result.context ?? []), ...notes]}
+      : result;
+  });
 
   on("tool.call", {tool: ["Bash", "PowerShell"]}, async ($, e, next) => {
     const {command, tool} = e;
@@ -198,8 +234,10 @@ export const register: Register = (on, options) => {
     const guards = isOn(await offHere($, off), [
       [
         "rg-only",
-        () =>
-          tool === "Bash" && isRecursiveGrep(command)
+        async () =>
+          tool === "Bash" &&
+          command.includes("grep") &&
+          isRecursiveGrep(command, await $.session.cwd())
             ? {deny: RG_REASON}
             : undefined,
       ],
@@ -224,15 +262,17 @@ export const register: Register = (on, options) => {
     const path = e.file_path;
     const offSet = await offHere($, off);
     const added = e.tool === "Write" ? e.content : e.new_string;
-    // plain-md drops the markers instead of denying, so the write lands on the first try.
-    const plain = offSet.has("plain-md") ? undefined : plainMd(path, added);
-    const text = plain ?? added;
+    // plain-md and no-bullet fix the text instead of denying, so the write lands on the first try.
+    const plain = offSet.has("plain-md")
+      ? added
+      : (plainMd(path, added) ?? added);
+    const text = offSet.has("no-bullet") ? plain : unbullet(path, plain);
     const call =
-      plain === undefined
+      text === added
         ? e
         : e.tool === "Write"
-          ? {...e, content: plain}
-          : {...e, new_string: plain};
+          ? {...e, content: text}
+          : {...e, new_string: text};
     const guards = isOn(offSet, [
       [
         "no-bullet",
@@ -246,19 +286,29 @@ export const register: Register = (on, options) => {
     return next(call);
   });
 
-  // A main-loop answer that lists unchecked items gets one follow-up prompt;
-  // the answer to that prompt is never followed up again.
+  // A main-loop answer that lists unchecked items, or else asks two or more
+  // questions, gets one follow-up prompt; its answer is never followed up again.
   let isFollowingUp = false;
   on("turn.complete", async ($, e, next) => {
     const result = await next(e);
     if (e.agentId !== undefined || e.reason !== "answer") return result;
     if (isFollowingUp) isFollowingUp = false;
-    else if (
-      listsUnchecked(e.answer) &&
-      !(await offHere($, off)).has("verify-first")
-    ) {
-      isFollowingUp = true;
-      void $.prompt.submit({text: VERIFY_REASON});
+    else {
+      const unchecked = listsUnchecked(e.answer);
+      if (unchecked || asksMany(e.answer)) {
+        const offSet = await offHere($, off);
+        const text = unchecked
+          ? offSet.has("verify-first")
+            ? undefined
+            : VERIFY_REASON
+          : offSet.has("ask-first")
+            ? undefined
+            : ASK_REASON;
+        if (text) {
+          isFollowingUp = true;
+          void $.prompt.submit({text});
+        }
+      }
     }
     return result;
   });

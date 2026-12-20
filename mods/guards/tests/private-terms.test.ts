@@ -68,6 +68,10 @@ test(
     for (const result of [write, edit, commit]) {
       expect(result.deny).toContain("private term");
     }
+    // 2026-12-12: 31 denies in one session, as the deny never said which word to replace.
+    expect(write.deny).toContain("The term: abc.");
+    expect(edit.deny).toContain("The term: Acme-Corp.");
+    expect(commit.deny).toContain("The term: ABC.");
     expect(ran).toEqual([]);
   },
 );
