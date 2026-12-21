@@ -668,6 +668,17 @@ const HOLD_REASON =
 const HOLD_MEDIA_REASON =
   "cache-handoff is building a handoff from the transcript. Its attachments are not kept, so this prompt comes back to the box once the handoff is ready: add them again and send it.";
 
+const LOST_IMAGE_REASON =
+  "cache-handoff: an [Image #N] tag in this prompt is only text now, since its image was not kept through the handoff. Delete the tag, paste the image again and send it.";
+
+// A held prompt comes back to the box as text, its image tags tied to no image.
+const isImageLost = (e: {
+  text: string;
+  attachments?: readonly {type: string}[];
+}) =>
+  (e.text.match(/\[Image #\d+\]/g)?.length ?? 0) >
+  (e.attachments?.filter((a) => a.type === "image").length ?? 0);
+
 const handoffIfDue = async ($: EngineInterface, now: number) => {
   if (
     !idle.isArmed ||
@@ -938,6 +949,8 @@ export const register: Register = (on, options) => {
     ) {
       return next(e);
     }
+    if (e.origin.kind === "composer" && isImageLost(e))
+      return {drop: LOST_IMAGE_REASON};
     return next({...e, text: await withPendingHandoff($, e.text)});
   }).catch((_$, e, next) =>
     // While Haiku writes, a broken hook must not let the prompt in.

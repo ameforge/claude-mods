@@ -1248,7 +1248,7 @@ test("prompts held together all leave the box once sent again, and text typed si
   expect(box.text).toBe("and the PR");
 });
 
-test("a held prompt with an image goes back to the box, and the next Enter carries the handoff", async ($, on) => {
+test("a held prompt with an image goes back to the box, refused until the image is pasted again, then carries the handoff", async ($, on) => {
   const clock = mock.clock(on);
   const {box, commands, prompts} = engine(on, cacheWrite("1h"), {
     messages: resumed,
@@ -1266,10 +1266,17 @@ test("a held prompt with an image goes back to the box, and the next Enter carri
   expect(prompts.length).toBe(0);
   expect(box.text).toBe("[Image #3]");
 
-  await typeInBox($, box, "[Image #3]");
+  const lost = await $.prompt.submit(typedPrompt("[Image #3]"));
+  expect(lost.drop).toContain("paste the image again");
+  expect(prompts.length).toBe(0);
+
+  await $.prompt.submit({
+    ...typedPrompt("[Image #4]"),
+    attachments: [{type: "image"}],
+  });
   expect(prompts.length).toBe(1);
   expect(prompts[0]).toContain("rebuilt body");
-  expect(prompts[0]).toEndWith("[Image #3]");
+  expect(prompts[0]).toEndWith("[Image #4]");
 });
 
 const passingGaps: [string, number, number][] = [
