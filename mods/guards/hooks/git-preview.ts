@@ -34,7 +34,11 @@ const has = (args: string[], ...flags: string[]) =>
   args.some((a) => flags.includes(a));
 
 // One git invocation as the step that previews it, or null when it keeps the work tree.
-const stepFor = (sub: string, args: string[], dir?: string): Step | null => {
+export const stepFor = (
+  sub: string,
+  args: string[],
+  dir?: string,
+): Step | null => {
   const status = (paths: string[], untracked = false): Step => ({
     dir,
     kind: "status",

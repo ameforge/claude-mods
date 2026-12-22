@@ -54,7 +54,7 @@ const targets = (tokens: string[]) => {
 
 // A quoted pattern may hold | ; or &, which end no command; a quoted $( ) does run one.
 const QUOTED = /'[^']*'|"(?:\\.|(?!\$\(|`)[^"\\])*"/g;
-const maskQuoted = (command: string) =>
+export const maskQuoted = (command: string) =>
   command.replace(QUOTED, (quoted) => quoted.replace(/[;&|\n]/g, " "));
 
 const plainPath = (path: string) =>

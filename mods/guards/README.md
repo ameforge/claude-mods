@@ -43,7 +43,7 @@ To switch a guard off in one repo only, set it to `"off"` in that repo's `.claud
 
 ## Bypass
 
-git-ask, git-preview and stage-guard skip their Run or Cancel dialog when the command is already allowed by the `permissions.allow` rules in the session folder's `.claude/settings.json` or `.claude/settings.local.json`, such as `Bash(git add:*)` in a vibe repo. Every part of a chained command must be allowed.
+git-ask, git-preview and stage-guard skip their Run or Cancel dialog when the command is already allowed by the `permissions.allow` rules in the session folder's `.claude/settings.json` or `.claude/settings.local.json`, such as `Bash(git add:*)` in a vibe repo. Only the git and `gh pr create` calls the guards ask about have to be allowed, so a `git status` in the same line does not bring the dialog back. A call that a `cd` or `git -C` moves to another repo is judged by that repo's own `.claude/settings.local.json`: a vibe repo runs without asking, any other asks. A line with `--git-dir`, `popd` or a `cd` in parentheses must be allowed as a whole.
 
 rg-only lets a command through when it ends with `# allow-grep-r`.
 
@@ -53,7 +53,7 @@ On Team, Enterprise and managed machines, `cc-plugin-sec-default` skips every `c
 
 ## Known limits
 
-- The allow rules in `~/.claude/settings.json` are not read, only those in the session folder's `.claude` settings.
+- The allow rules in `~/.claude/settings.json` are not read, only those of the session folder and of the repo a command moves to.
 - no-credit reads the command line only, so a message passed with `git commit -F <file>` is not checked.
 - git-ask treats a move target it cannot resolve (`$HOME`, `~`, `%VAR%`) as a work repo and asks.
 - private-terms catches a file a shell writes at the next commit or push, not when it is written.

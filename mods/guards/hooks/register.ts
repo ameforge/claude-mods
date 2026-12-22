@@ -1,5 +1,11 @@
 import type {EngineInterface, Register} from "claude-code";
-import {allowRules, isAllowed, repoOff, SETTINGS_FILES} from "./allowed";
+import {
+  allowRules,
+  askingCalls,
+  isAllowed,
+  repoOff,
+  SETTINGS_FILES,
+} from "./allowed";
 import {ASK_REASON, asksMany} from "./ask-first";
 import {bigOutputNote, fillsContext, resultSize} from "./big-output";
 import {type Run, resolveDir} from "./command-line";
@@ -28,7 +34,31 @@ import {
 } from "./stage-guard";
 import {listsUnchecked, VERIFY_REASON} from "./verify-first";
 
-// A command the session folder's .claude settings allow skips the asking guards.
+// The allow rules for a tool in a folder's .claude settings.
+const rulesIn = async (
+  $: EngineInterface,
+  tool: string,
+  root: string,
+  files: string[],
+) => {
+  const texts = await Promise.all(
+    files.map((file) => $.fs.read(`${root}/.claude/${file}`).catch(() => "")),
+  );
+  return allowRules(texts.map(String), tool);
+};
+
+// The rules of the repo a cd or git -C moves to. Only its settings.local.json
+// counts: a cloned repo's settings.json is someone else's word.
+const rulesAt = async ($: EngineInterface, tool: string, dir: string) => {
+  const argv = ["git", "-C", dir, "rev-parse", "--show-toplevel"];
+  const top = await $.process.run(argv).catch(() => null);
+  if (top?.exitCode !== 0) return [];
+  return rulesIn($, tool, top.stdout.trim(), ["settings.local.json"]);
+};
+
+// A command skips the asking guards when the session folder's .claude settings
+// allow all of it, or when each git call the guards ask about is allowed by the
+// repo it runs in, whatever else the line holds.
 // shortcut: allow rules in ~/.claude/settings.json are not read; read them too if a global allow should quiet the guards.
 const allowedHere = async (
   $: EngineInterface,
@@ -36,12 +66,16 @@ const allowedHere = async (
   command: string,
 ) => {
   const cwd = await $.session.cwd();
-  const texts = await Promise.all(
-    SETTINGS_FILES.map((file) =>
-      $.fs.read(`${cwd}/.claude/${file}`).catch(() => ""),
-    ),
+  const here = await rulesIn($, tool, cwd, SETTINGS_FILES);
+  if (isAllowed(command, here)) return true;
+  const asking = askingCalls(command);
+  const allowed = await Promise.all(
+    asking.map(async ({dir, text}) => {
+      const rules = dir ? await rulesAt($, tool, resolveDir(dir, cwd)) : here;
+      return rules.some((rule) => rule.test(text));
+    }),
   );
-  return isAllowed(command, allowRules(texts.map(String), tool));
+  return allowed.length > 0 && allowed.every(Boolean);
 };
 
 // The off setting plus the guards the session folder switches off.
