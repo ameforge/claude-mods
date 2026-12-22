@@ -1,13 +1,13 @@
 import type {EngineInterface, Register} from "claude-code";
 import {allowRules, isAllowed, repoOff, SETTINGS_FILES} from "./allowed";
 import {ASK_REASON, asksMany} from "./ask-first";
-import {bigOutputNote, fillsContext} from "./big-output";
+import {bigOutputNote, fillsContext, resultSize} from "./big-output";
 import {type Run, resolveDir} from "./command-line";
 import {GIT_REASON, labOrigin, needsGitAsk} from "./git-ask";
 import {PREVIEW_REASON, previewFiles, previewQuestion} from "./git-preview";
 import {BULLET_REASON, hasBullet, unbullet} from "./no-bullet";
 import {CREDIT_REASON, commitOrPrDirs, hasCredit} from "./no-credit";
-import {plainMd} from "./plain-md";
+import {isMd, plainMd} from "./plain-md";
 import {
   fileDir,
   leaksPrivate,
@@ -202,6 +202,22 @@ export const register: Register = (on, options) => {
     return count >= 2;
   };
 
+  // big-output: a REPL or Poll result raises no tool.call, so its size is read
+  // from the row it adds to the conversation and noted on that loop's next call.
+  const longRows = new Map<string, string>();
+  on("session.append", {door: "tool-result"}, (_$, e, next) => {
+    const tool = e.origin.kind === "tool" ? e.origin.tool : "";
+    if (tool === "REPL" || tool === "Poll") {
+      const size = resultSize(e.message.content);
+      if (fillsContext("", size))
+        longRows.set(
+          e.agentId ?? "",
+          bigOutputNote(size, `The last ${tool} result`),
+        );
+    }
+    return next(e);
+  });
+
   // Registered first, so it is the outermost hook and reads every result,
   // the denies of the guards below included. A deny carries no context, so
   // repeat-error adds its note to the deny text.
@@ -223,11 +239,15 @@ export const register: Register = (on, options) => {
     if (result.deny !== undefined)
       return repeated ? {deny: `${result.deny}\n\n${REPEAT_NOTE}`} : result;
     const size = result.text?.length ?? 0;
+    const earlier = longRows.get(e.agentId ?? "");
+    longRows.delete(e.agentId ?? "");
+    const bigNote =
+      earlier ??
+      (fillsContext(e.tool_use_id, size) ? bigOutputNote(size) : undefined);
     const notes = [
       ...(repeated ? [REPEAT_NOTE] : []),
-      ...(fillsContext(e.tool_use_id, size) &&
-      !(await offHere($, off)).has("big-output")
-        ? [bigOutputNote(size)]
+      ...(bigNote && !(await offHere($, off)).has("big-output")
+        ? [bigNote]
         : []),
     ];
     return notes.length
@@ -271,9 +291,14 @@ export const register: Register = (on, options) => {
     const offSet = await offHere($, off);
     const added = e.tool === "Write" ? e.content : e.new_string;
     // plain-md and no-bullet fix the text instead of denying, so the write lands on the first try.
+    const file =
+      e.tool === "Edit" && isMd(path)
+        ? String(await $.fs.read(path).catch(() => ""))
+        : "";
+    const old = e.tool === "Edit" ? e.old_string : "";
     const plain = offSet.has("plain-md")
       ? added
-      : (plainMd(path, added) ?? added);
+      : (plainMd(path, added, file, old) ?? added);
     const text = offSet.has("no-bullet") ? plain : unbullet(path, plain);
     const call =
       text === added

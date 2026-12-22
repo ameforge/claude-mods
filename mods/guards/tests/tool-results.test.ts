@@ -31,6 +31,46 @@ test("big-output leaves a call inside a REPL script alone", () => {
   expect(fillsContext("toolu_013zPz", 70_000)).toBe(true);
 });
 
+// 2026-12-18 to 12-22: 87 of 3,298 Poll results were this long and none got a note.
+test("big-output notes a long REPL or Poll result on that loop's next call", async ($, on) => {
+  engine(on, [
+    {result: "x", text: "x"},
+    {result: "x", text: "x"},
+    {result: "x", text: "x"},
+    {result: "x", text: "x"},
+  ]);
+  const append = (tool: string, size: number) =>
+    $.session.append({
+      door: "tool-result",
+      message: {
+        content: [
+          {
+            content: [{text: "x".repeat(size), type: "text"}],
+            tool_use_id: "toolu_1",
+            type: "tool_result",
+          },
+        ],
+        role: "user",
+        type: "user",
+      },
+      origin: {kind: "tool", tool},
+      uuid: "u1",
+    });
+  await append("Read", 30_000);
+  await append("Poll", 20_000);
+  const fine = await $.tool.call({tool: TOOL} as never);
+  expect(fine.context).toBeUndefined();
+  for (const tool of ["REPL", "Poll"]) {
+    await append(tool, 30_000);
+    const noted = await $.tool.call({tool: TOOL} as never);
+    expect(noted.context?.join("\n")).toContain(
+      `The last ${tool} result was 30000 characters`,
+    );
+  }
+  const once = await $.tool.call({tool: TOOL} as never);
+  expect(once.context).toBeUndefined();
+});
+
 // 2026-12-10 to 12-20: 37 sessions hit one error three or more times, one of them 60 times.
 test("repeat-error adds a note from the second identical error on", async ($, on) => {
   engine(on, [

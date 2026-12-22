@@ -66,3 +66,35 @@ test("plain-md lets plain markdown, code and other files through unchanged", asy
   });
   expect(ran).toEqual([...texts, "const x = a ** b; // *y*"]);
 });
+
+// 2026-12-22: an Edit of a command inside a fence lost the * of two globs.
+test("plain-md reads an Edit in place, so code around it is kept", async ($, on) => {
+  const ran = engine(on);
+  const globs = 'node --test "a/*.test.mjs" "b/*.test.mjs"';
+  const files: Record<string, string> = {
+    "fence.md": "Run **it**:\r\n\r\n```bash\r\nold\r\n```\r\n",
+    "indented.md": "1. Run:\n   ```bash\n   old\n   ```\n",
+    "inline.md": "| `old` | ok |\n",
+    "prose.md": "```\ncode\n```\nold\n",
+  };
+  on(
+    "fs.read",
+    (_$, e) =>
+      ({value: files[e.path.split(/[\\/]/).at(-1) ?? ""] ?? "{}"}) as never,
+  );
+  for (const name of ["fence.md", "indented.md", "inline.md"]) {
+    await $.tool.call({
+      file_path: `D:/a/${name}`,
+      new_string: globs,
+      old_string: "old",
+      tool: "Edit",
+    });
+  }
+  await $.tool.call({
+    file_path: "D:/a/prose.md",
+    new_string: "a **b** `**c**`",
+    old_string: "old",
+    tool: "Edit",
+  });
+  expect(ran).toEqual([globs, globs, globs, "a b `**c**`"]);
+});
