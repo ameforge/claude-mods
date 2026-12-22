@@ -52,6 +52,11 @@ const targets = (tokens: string[]) => {
   return hasPattern ? operands : operands.slice(1);
 };
 
+// A quoted pattern may hold | ; or &, which end no command; a quoted $( ) does run one.
+const QUOTED = /'[^']*'|"(?:\\.|(?!\$\(|`)[^"\\])*"/g;
+const maskQuoted = (command: string) =>
+  command.replace(QUOTED, (quoted) => quoted.replace(/[;&|\n]/g, " "));
+
 const plainPath = (path: string) =>
   path.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
 
@@ -72,6 +77,6 @@ const isRecursiveSegment = (segment: string, cwd?: string) => {
 
 export const isRecursiveGrep = (command: string, cwd?: string) =>
   !command.includes(RG_BYPASS) &&
-  command
+  maskQuoted(command)
     .split(/[;&|\n]|\$\(|`/)
     .some((segment) => isRecursiveSegment(segment, cwd));

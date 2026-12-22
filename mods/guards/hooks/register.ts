@@ -1,7 +1,7 @@
 import type {EngineInterface, Register} from "claude-code";
 import {allowRules, isAllowed, repoOff, SETTINGS_FILES} from "./allowed";
 import {ASK_REASON, asksMany} from "./ask-first";
-import {BIG_OUTPUT, bigOutputNote} from "./big-output";
+import {bigOutputNote, fillsContext} from "./big-output";
 import {type Run, resolveDir} from "./command-line";
 import {GIT_REASON, labOrigin, needsGitAsk} from "./git-ask";
 import {PREVIEW_REASON, previewFiles, previewQuestion} from "./git-preview";
@@ -207,8 +207,15 @@ export const register: Register = (on, options) => {
   // repeat-error adds its note to the deny text.
   on("tool.call", async ($, e, next) => {
     const result = await next(e);
+    // A guard denies every command it catches with one text, so its deny
+    // counts as repeated only when the same call is sent again.
+    const {tool_use_id: _id, ...call} = e;
     const failure =
-      result.deny ?? (result.isError ? (result.text ?? "") : undefined);
+      result.deny === undefined
+        ? result.isError
+          ? (result.text ?? "")
+          : undefined
+        : JSON.stringify(call);
     const repeated =
       failure !== undefined &&
       failedAgain(errorKey(e.tool, failure)) &&
@@ -218,7 +225,8 @@ export const register: Register = (on, options) => {
     const size = result.text?.length ?? 0;
     const notes = [
       ...(repeated ? [REPEAT_NOTE] : []),
-      ...(size > BIG_OUTPUT && !(await offHere($, off)).has("big-output")
+      ...(fillsContext(e.tool_use_id, size) &&
+      !(await offHere($, off)).has("big-output")
         ? [bigOutputNote(size)]
         : []),
     ];

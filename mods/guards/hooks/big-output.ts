@@ -1,6 +1,10 @@
 // big-output: a tool result this long fills the context window and brings
 // compaction sooner, so the agent is told how to keep the next one short.
-export const BIG_OUTPUT = 20_000;
+const BIG_OUTPUT = 20_000;
+
+// A call made inside a REPL script returns to the script, not to the context.
+export const fillsContext = (toolUseId: string, size: number) =>
+  size > BIG_OUTPUT && !toolUseId.startsWith("repl_");
 
 export const bigOutputNote = (size: number) =>
   `That tool result was ${size} characters, which fills the context window and brings compaction sooner. ` +

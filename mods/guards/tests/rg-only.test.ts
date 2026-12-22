@@ -20,6 +20,8 @@ test("rg-only blocks recursive grep over the whole tree", async ($, on) => {
     "grep -rn 'two words'",
     "cd src && egrep -Ri foo .",
     "echo $(grep -r foo .)",
+    'echo "$(grep -r foo . | head)"',
+    "grep -rnE 'foo|bar' .",
     "grep -rn foo ~",
     "grep -rn -e foo -e bar ./",
     "grep -r foo C:/",
@@ -42,6 +44,9 @@ test("rg-only lets other commands through", async ($, on) => {
     "grep -rn -A 3 foo src/hooks",
     "grep -rn -e foo -e bar packages/*/src",
     "grep -rn foo -- -r",
+    // 2026-12-22: the | inside the quoted pattern was read as a pipe, which left no path.
+    "grep -rnlE 'foo|bar' .claude docs README.md",
+    'grep -rn "foo;|bar$" src | head',
     "grep foo file.txt",
     "cat log | grep -i error",
     "grep -n foo -- -r",

@@ -7,6 +7,10 @@ import {gitCalls, type Run, resolveDir, statusFiles} from "./command-line";
 export const PREVIEW_REASON =
   "this git command would discard uncommitted changes";
 const SHOWN = 10;
+// The session scratchpad under the temp folder holds only throwaway copies.
+const SCRATCH = /[\\/]te?mp[\\/]claude[^\\/]*[\\/](?:.*[\\/])?scratchpad[\\/]/i;
+const isScratch = (dir: string) =>
+  SCRATCH.test(dir) && !/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(dir);
 
 type Step =
   | {kind: "status"; dir?: string; paths: string[]; untracked: boolean}
@@ -125,6 +129,7 @@ const filesFor = async (run: Run, step: Step, cwd: string) => {
 export const previewFiles = async (command: string, cwd: string, run: Run) => {
   const files = new Set<string>();
   for (const step of destructiveSteps(command)) {
+    if (isScratch(resolveDir(step.dir, cwd))) continue;
     try {
       for (const f of await filesFor(run, step, cwd)) files.add(f);
     } catch {
