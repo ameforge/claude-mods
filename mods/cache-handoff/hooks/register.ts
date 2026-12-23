@@ -1,5 +1,6 @@
 import type {
   EngineInterface,
+  PromptMedia,
   Register,
   SessionMessage,
   Timer,
@@ -26,6 +27,7 @@ const TIER_SCAN_ROWS = 400;
 const STORE_MAX_AGE_MS = 7 * 24 * 60 * MINUTE_MS;
 const STORE_PREFIX = "handoff:";
 const NO_HANDOFF = "NO_HANDOFF";
+const IMAGE_TAG = /\[Image #\d+\]/g;
 
 // A model that opens with the Ticket: line HANDOFF_PROMPT asks for may still
 // mean the work is finished.
@@ -73,7 +75,13 @@ const idle = {
   // plugin's such as cache-keepalive's: the cache goes cold one TTL after the
   // later of this and the last turn.
   forkedAt: undefined as number | undefined,
-  heldPrompts: [] as {text: string; isRelayed: boolean; hasMedia: boolean}[],
+  heldPrompts: [] as {
+    // Where the prompt's images and files were saved, for the resend to name.
+    files: readonly string[];
+    isMediaLost: boolean;
+    isRelayed: boolean;
+    text: string;
+  }[],
   isArmed: false,
   isColdHandled: false,
   isDisabled: false,
@@ -515,10 +523,50 @@ const takeOutOfBox = async (
   if (text !== box.text) await $.prompt.fill({text});
 };
 
+// A plugin's prompt carries no attachments, so the resend names each saved file
+// where its tag stood.
+export const withFiles = (text: string, files: readonly string[]) => {
+  const left = files.map((path) => `[Attached file, read it: ${path}]`);
+  const named = text.replace(IMAGE_TAG, (tag) => left.shift() ?? tag);
+  return [named, ...left].join("\n");
+};
+
+// Where the attachments were saved, or undefined when one could not be kept.
+const saveMedia = async (
+  $: EngineInterface,
+  attachments: readonly {id?: string}[],
+) => {
+  const files: string[] = [];
+  try {
+    for (const {id} of attachments) {
+      if (id === undefined) return undefined;
+      let base64 = "";
+      let mediaType = "";
+      let offset: number | undefined = 0;
+      while (offset !== undefined) {
+        const slice: PromptMedia = await $.prompt.media({id, offset});
+        if (slice.base64 === undefined) return undefined;
+        base64 += slice.base64;
+        mediaType = slice.mediaType;
+        offset = slice.next;
+      }
+      const dir =
+        (await $.env.get("TEMP")) ?? (await $.env.get("TMPDIR")) ?? "/tmp";
+      const path = `${dir}/cache-handoff-${id}.${mediaType.split("/")[1]}`;
+      await $.fs.write(path, {base64});
+      files.push(path);
+    }
+    return files;
+  } catch (error) {
+    $.ui.log(`cache-handoff: could not save an image: ${errorText(error)}`);
+    return undefined;
+  }
+};
+
 // Prompts held while Haiku wrote are sent again, so one Enter is enough. Only
 // with a handoff offered (notice) does a typed one go back to the box, so the
-// person can pick /handoff now over the old conversation, and one that had an
-// image or file, which a resend would lose, so the person adds it again.
+// person can pick /handoff now over the old conversation, and one whose image
+// or file could not be saved, so the person adds it again.
 const returnHeldPrompts = async (
   $: EngineInterface,
   isHandoffOffered: boolean,
@@ -526,14 +574,17 @@ const returnHeldPrompts = async (
   const held = idle.heldPrompts;
   idle.heldPrompts = [];
   const toBox = held.filter(
-    (p) => !p.isRelayed && (isHandoffOffered || p.hasMedia),
+    (p) => !p.isRelayed && (isHandoffOffered || p.isMediaLost),
   );
   const sent = held.filter((p) => !toBox.includes(p));
   // The mod's own submit skips its own prompt.submit hook, so it carries the
   // handoff here.
   for (const prompt of sent)
     void $.prompt
-      .submit({asUser: true, text: await withPendingHandoff($, prompt.text)})
+      .submit({
+        asUser: true,
+        text: await withPendingHandoff($, withFiles(prompt.text, prompt.files)),
+      })
       .catch((error) =>
         $.ui.log(
           `cache-handoff: could not send the held prompt again: ${errorText(error)}`,
@@ -542,7 +593,9 @@ const returnHeldPrompts = async (
   // Claude Code puts dropped prompts back one per line; take out those sent.
   const box = await $.prompt.read();
   const draft = sent.filter((p) => !p.isRelayed).reduce(withoutLine, box.text);
-  const typed = toBox.filter((p) => !draft.includes(p.text)).map((p) => p.text);
+  const typed = toBox
+    .filter((p) => !draft.includes(p.text))
+    .map((p) => withFiles(p.text, p.files));
   const text = [...typed, ...(draft.trim() === "" ? [] : [draft])].join("\n\n");
   if (text === box.text) return;
   const filled = await $.prompt.fill({text});
@@ -660,7 +713,7 @@ const startRebuild = async ($: EngineInterface) => {
 };
 
 const COMPACT_SKIP_REASON =
-  "cache-handoff: the cache is cold, so Haiku writes a handoff instead of a full-price compaction";
+  "The cache is cold, so Haiku writes a handoff instead of a full-price compaction.";
 
 const HOLD_REASON =
   "cache-handoff is building a handoff from the transcript and takes this prompt on once it is ready; no need to send it again.";
@@ -676,7 +729,7 @@ const isImageLost = (e: {
   text: string;
   attachments?: readonly {type: string}[];
 }) =>
-  (e.text.match(/\[Image #\d+\]/g)?.length ?? 0) >
+  (e.text.match(IMAGE_TAG)?.length ?? 0) >
   (e.attachments?.filter((a) => a.type === "image").length ?? 0);
 
 const handoffIfDue = async ($: EngineInterface, now: number) => {
@@ -916,16 +969,26 @@ export const register: Register = (on, options) => {
       idle.pendingHandoff === undefined
     ) {
       if (!idle.isRebuilding && (await isColdPrompt($))) await startRebuild($);
+      const saved = idle.isRebuilding
+        ? await saveMedia($, e.attachments ?? [])
+        : [];
+      // Checked again: a rebuild that ended meanwhile has sent the held prompts.
       if (idle.isRebuilding) {
         const isRelayed = e.origin.kind === "plugin";
-        const hasMedia = (e.attachments?.length ?? 0) > 0;
         // Enter pressed again on the prompt the engine put back, edited or
-        // not, replaces it.
-        const held = {hasMedia, isRelayed, text: e.text};
+        // not, replaces it and keeps its saved files.
+        const replaced = idle.heldPrompts.filter(
+          (p) => !p.isRelayed && !isRelayed && e.text.includes(p.text),
+        );
+        const isMediaLost = saved === undefined;
+        const held = {
+          files: saved?.length ? saved : replaced.flatMap((p) => p.files),
+          isMediaLost,
+          isRelayed,
+          text: e.text,
+        };
         idle.heldPrompts = [
-          ...idle.heldPrompts.filter(
-            (p) => p.isRelayed || isRelayed || !e.text.includes(p.text),
-          ),
+          ...idle.heldPrompts.filter((p) => !replaced.includes(p)),
           held,
         ];
         if (!isRelayed)
@@ -937,7 +1000,7 @@ export const register: Register = (on, options) => {
             );
           });
         return {
-          drop: hasMedia ? HOLD_MEDIA_REASON : HOLD_REASON,
+          drop: isMediaLost ? HOLD_MEDIA_REASON : HOLD_REASON,
         };
       }
     }
@@ -1025,19 +1088,27 @@ export const register: Register = (on, options) => {
   }).catch((_$, e, next) => next(e));
 
   // A /compact on a cold cache would re-read the whole transcript at full price.
-  on("session.compact", async ($, e, next) => {
-    const isMain = e.agentId === undefined && e.trigger !== "precompute";
-    if (
-      isMain &&
-      e.trigger === "manual" &&
-      (idle.isRebuilding || (await isColdPrompt($)))
-    ) {
+  // Hooked here, since cc-plugin-sec-default skips this plugin's session.compact.
+  on("command.run", {command: "compact"}, async ($, e, next) => {
+    if (idle.isRebuilding || (await isColdPrompt($))) {
       if (!idle.isRebuilding) await startRebuild($);
-      return {skip: COMPACT_SKIP_REASON};
+      return {text: COMPACT_SKIP_REASON};
     }
-    // A compaction has already paid to read the cold transcript, so its gap needs no handoff.
+    // Before it runs: a prompt queued behind it can arrive ahead of its result.
+    endGap();
+    return next(e);
+  }).catch((_$, e, next) => next(e));
+
+  // A compaction a plugin or the engine ran has already paid to read the cold
+  // transcript, so its gap needs no handoff.
+  on("session.compact", async (_$, e, next) => {
     const result = await next(e);
-    if (isMain && result.messages !== undefined) endGap();
+    if (
+      e.agentId === undefined &&
+      e.trigger !== "precompute" &&
+      result.messages !== undefined
+    )
+      endGap();
     return result;
   }).catch((_$, e, next) => next(e));
 

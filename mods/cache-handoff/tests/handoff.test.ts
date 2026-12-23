@@ -12,6 +12,7 @@ import {
   type TestOptions,
   test,
 } from "claude-code/testing";
+import {withFiles} from "../hooks/register";
 
 const MINUTE = 60_000;
 // How the person typing a slash command reaches command.run.
@@ -1248,7 +1249,7 @@ test("prompts held together all leave the box once sent again, and text typed si
   expect(box.text).toBe("and the PR");
 });
 
-test("a held prompt with an image goes back to the box, refused until the image is pasted again, then carries the handoff", async ($, on) => {
+test("a held prompt whose image cannot be saved goes back to the box, refused until the image is pasted again, then carries the handoff", async ($, on) => {
   const clock = mock.clock(on);
   const {box, commands, prompts} = engine(on, cacheWrite("1h"), {
     messages: resumed,
@@ -1278,6 +1279,26 @@ test("a held prompt with an image goes back to the box, refused until the image 
   expect(prompts[0]).toContain("rebuilt body");
   expect(prompts[0]).toEndWith("[Image #4]");
 });
+
+const savedFiles: [string, string, string[], string][] = [
+  [
+    "names each saved file where its tag stood",
+    "compare [Image #3] with [Image #4]",
+    ["a.png", "b.png"],
+    "compare [Attached file, read it: a.png] with [Attached file, read it: b.png]",
+  ],
+  [
+    "adds a file with no tag below the text",
+    "read this",
+    ["a.pdf"],
+    "read this\n[Attached file, read it: a.pdf]",
+  ],
+];
+for (const [name, text, files, resent] of savedFiles) {
+  test(`the resend of a held prompt ${name}`, () => {
+    expect(withFiles(text, files)).toBe(resent);
+  });
+}
 
 const passingGaps: [string, number, number][] = [
   ["a warm gap", 30 * MINUTE, 120_000],
@@ -1456,31 +1477,24 @@ for (const [name, trigger, compacted, handoffs] of compactions) {
   });
 }
 
-// The engine's own compaction, counted, so a skipped one shows as never run.
-const countCompactions = (on: On) => {
-  const counter = {runs: 0};
-  on("session.compact", (_$, e) => {
-    counter.runs += 1;
-    return {messages: e.messages};
-  });
-  return counter;
-};
+// The person typing /compact, as the mod hears it where an organization's
+// managed settings keep session.compact from installed plugins.
+const typeCompact = ($: Parameters<TestBody>[0]) =>
+  $.command.run({...typed, args: "", command: "compact"});
+const compactRuns = (commands: string[]) =>
+  commands.filter((command) => command === "compact").length;
 
 test("a /compact typed after a cold gap is skipped, and Haiku writes the handoff instead", async ($, on) => {
   const clock = mock.clock(on);
   const {commands, completions, prompts} = engine(on, cacheWrite("1h"), {
     messages: resumed,
   });
-  const compaction = countCompactions(on);
   await oneTurn($);
   await clock.advance(61 * MINUTE);
-  const result = await $.session.compact({
-    messages: resumed,
-    trigger: "manual",
-  });
-  expect(result.messages).toBeUndefined();
+  const result = await typeCompact($);
+  expect(result.text).toContain("The cache is cold");
   await clock.advance(1);
-  expect(compaction.runs).toBe(0);
+  expect(compactRuns(commands)).toBe(0);
   expect(completions.length).toBe(1);
   expect(commands[0]).toBe("clear");
 
@@ -1491,14 +1505,13 @@ test("a /compact typed after a cold gap is skipped, and Haiku writes the handoff
 
 test("a /compact typed on a warm cache runs and ends the gap, so a later prompt stays", async ($, on) => {
   const clock = mock.clock(on);
-  const {completions, prompts} = engine(on, cacheWrite("1h"), {
+  const {commands, completions, prompts} = engine(on, cacheWrite("1h"), {
     messages: resumed,
   });
-  const compaction = countCompactions(on);
   await oneTurn($);
   await clock.advance(30 * MINUTE);
-  await $.session.compact({messages: resumed, trigger: "manual"});
-  expect(compaction.runs).toBe(1);
+  await typeCompact($);
+  expect(compactRuns(commands)).toBe(1);
   await clock.advance(31 * MINUTE);
   await $.prompt.submit(typedPrompt("other work"));
   await clock.advance(1);
@@ -1508,20 +1521,19 @@ test("a /compact typed on a warm cache runs and ends the gap, so a later prompt 
 
 test("a /compact typed again after Haiku fails on a cold gap runs", async ($, on) => {
   const clock = mock.clock(on);
-  const {completions} = engine(on, cacheWrite("1h"), {
+  const {commands, completions} = engine(on, cacheWrite("1h"), {
     completeReply: "api-error",
     messages: resumed,
   });
-  const compaction = countCompactions(on);
   await oneTurn($);
   await clock.advance(61 * MINUTE);
-  await $.session.compact({messages: resumed, trigger: "manual"});
+  await typeCompact($);
   await clock.advance(1);
   expect(completions.length).toBe(1);
-  expect(compaction.runs).toBe(0);
+  expect(compactRuns(commands)).toBe(0);
 
-  await $.session.compact({messages: resumed, trigger: "manual"});
-  expect(compaction.runs).toBe(1);
+  await typeCompact($);
+  expect(compactRuns(commands)).toBe(1);
 });
 
 test("a /compact typed while Haiku writes is skipped, and Haiku runs once", async ($, on) => {
@@ -1530,22 +1542,18 @@ test("a /compact typed while Haiku writes is skipped, and Haiku runs once", asyn
   const completeGate = new Promise<void>((resolve) => {
     answer = resolve;
   });
-  const {completions} = engine(on, cacheWrite("1h"), {
+  const {commands, completions} = engine(on, cacheWrite("1h"), {
     completeGate,
     messages: resumed,
   });
-  const compaction = countCompactions(on);
   await oneTurn($);
   await clock.advance(61 * MINUTE);
   await $.prompt.submit(typedPrompt("go on"));
   await clock.advance(1);
-  const result = await $.session.compact({
-    messages: resumed,
-    trigger: "manual",
-  });
-  expect(result.messages).toBeUndefined();
+  const result = await typeCompact($);
+  expect(result.text).toContain("The cache is cold");
   answer();
   await clock.advance(1);
-  expect(compaction.runs).toBe(0);
+  expect(compactRuns(commands)).toBe(0);
   expect(completions.length).toBe(1);
 });
