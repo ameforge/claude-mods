@@ -1231,6 +1231,17 @@ test("a held prompt leaves the box while Haiku writes, and text typed since stay
   expect(box.text).toBe("and the PR");
 });
 
+test("a held prompt with a leading space leaves the box", async ($, on) => {
+  const clock = mock.clock(on);
+  const {box, prompts} = engine(on, cacheWrite("1h"), {messages: resumed});
+  await oneTurn($);
+  await clock.advance(61 * MINUTE);
+  await typeInBox($, box, " go on");
+  await clock.advance(1);
+  expect(prompts.length).toBe(1);
+  expect(box.text).toBe("");
+});
+
 // Prompts queued during /compact are dropped back to back, each put back a line below.
 test("prompts held together all leave the box once sent again, and text typed since stays", async ($, on) => {
   const clock = mock.clock(on);

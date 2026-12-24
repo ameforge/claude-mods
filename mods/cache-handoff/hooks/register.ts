@@ -509,8 +509,13 @@ const withPendingHandoff = async ($: EngineInterface, text: string) => {
   return carried;
 };
 
-const withoutLine = (text: string, prompt: {text: string}) =>
-  `\n${text}\n`.replace(`\n${prompt.text.trim()}\n`, "\n").slice(1, -1);
+// The box keeps the spaces typed around a prompt, so they go with it.
+const withoutLine = (text: string, prompt: {text: string}) => {
+  const typed = prompt.text.trim().replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
+  return `\n${text}\n`
+    .replace(new RegExp(`\\n[^\\S\\n]*${typed}[^\\S\\n]*\\n`), "\n")
+    .slice(1, -1);
+};
 
 // Claude Code puts a dropped prompt back in the box; the mod keeps its own copy.
 const takeOutOfBox = async (
