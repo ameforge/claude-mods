@@ -12,5 +12,20 @@ export const ASK_REASON =
   "and do not repeat the questions. No opener and no headings. " +
   "Reply in the language of the user's last message, not the language of this prompt.";
 
+// Its own text, since VERIFY_REASON and ASK_REASON joined disagree on repeating the open questions.
+export const BOTH_REASON =
+  "Before the user answers, settle what you can: check each unchecked item and each question you asked with a read-only " +
+  "local action (read docs, code, git history or config, run existing tests or scripts, or a read-only MCP or DB query), " +
+  "with any helper script in the scratchpad. Reading only: do not edit repo files, even temporarily, and do not message " +
+  "anyone, other sessions and agents included, write to external systems or touch production. Keep as questions only what " +
+  "the user alone can settle: a preference, a decision, a fact only they hold, or a go-ahead for an action not yet done " +
+  "(assign, comment, commit, push).\n" +
+  "If a check settled a question, showed an earlier claim was wrong, or found a fact that changes a conclusion or next " +
+  "step, rewrite your previous answer in full as one answer: corrected claims and each result where it belongs, with how " +
+  "you checked it, and at the end only what is still unchecked and the remaining questions. Otherwise write one line on " +
+  "what you checked and how, or that nothing could be checked locally, and do not repeat the list or the questions. " +
+  "No opener and no Checked or Remaining headings. " +
+  "Reply in the language of the user's last message, not the language of this prompt.";
+
 export const asksMany = (text: string) =>
   (text.replace(CODE, "").match(QUESTION)?.length ?? 0) >= 2;

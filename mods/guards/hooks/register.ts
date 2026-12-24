@@ -6,7 +6,7 @@ import {
   repoOff,
   SETTINGS_FILES,
 } from "./allowed";
-import {ASK_REASON, asksMany} from "./ask-first";
+import {ASK_REASON, asksMany, BOTH_REASON} from "./ask-first";
 import {bigOutputNote, fillsContext, resultSize} from "./big-output";
 import {type Run, resolveDir} from "./command-line";
 import {GIT_REASON, labOrigin, needsGitAsk} from "./git-ask";
@@ -353,8 +353,8 @@ export const register: Register = (on, options) => {
     return next(call);
   });
 
-  // A main-loop answer that lists unchecked items, or else asks two or more
-  // questions, gets one follow-up prompt; its answer is never followed up again.
+  // A main-loop answer that lists unchecked items, asks two or more questions,
+  // or both, gets one follow-up prompt; its answer is never followed up again.
   let isFollowingUp = false;
   on("turn.complete", async ($, e, next) => {
     const result = await next(e);
@@ -362,15 +362,19 @@ export const register: Register = (on, options) => {
     if (isFollowingUp) isFollowingUp = false;
     else {
       const unchecked = listsUnchecked(e.answer);
-      if (unchecked || asksMany(e.answer)) {
+      const asking = asksMany(e.answer);
+      if (unchecked || asking) {
         const offSet = await offHere($, off);
-        const text = unchecked
-          ? offSet.has("verify-first")
-            ? undefined
-            : VERIFY_REASON
-          : offSet.has("ask-first")
-            ? undefined
-            : ASK_REASON;
+        const verify = unchecked && !offSet.has("verify-first");
+        const ask = asking && !offSet.has("ask-first");
+        const text =
+          verify && ask
+            ? BOTH_REASON
+            : verify
+              ? VERIFY_REASON
+              : ask
+                ? ASK_REASON
+                : undefined;
         if (text) {
           isFollowingUp = true;
           void $.prompt.submit({text});

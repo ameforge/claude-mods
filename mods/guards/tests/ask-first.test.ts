@@ -31,7 +31,7 @@ test("ask-first follows up an answer that asks two or more questions", async ($,
   expect(prompts[0]).toEndWith("not the language of this prompt.");
 });
 
-test("ask-first leaves one question, code and URLs alone, and yields to verify-first", async ($, on) => {
+test("ask-first leaves one question, code and URLs alone", async ($, on) => {
   const prompts = engine(on);
   for (const text of [
     "Done. Should I push it?",
@@ -41,10 +41,41 @@ test("ask-first leaves one question, code and URLs alone, and yields to verify-f
     await $.turn.complete({...answer, answer: text} as never);
   }
   expect(prompts).toEqual([]);
-  await $.turn.complete({
-    ...answer,
-    answer: "Not checked:\n- the build?\n- the CI?",
-  } as never);
-  expect(prompts.length).toBe(1);
-  expect(prompts[0]).toContain("Verify each unchecked item now");
 });
+
+const both =
+  "Done.\n\nNot checked:\n- the CI run\n\n1. Which branch?\n2. Keep the old flag?";
+
+// Until 0.12.2 only verify-first's prompt went out, so nothing asked the agent to settle the questions.
+test("an answer that meets verify-first and ask-first gets one follow-up for both", async ($, on) => {
+  const prompts = engine(on);
+  await $.turn.complete({...answer, answer: both} as never);
+  // The follow-up's own answer meets both again and still ends the round.
+  await $.turn.complete({...answer, answer: both} as never);
+  expect(prompts.length).toBe(1);
+  expect(prompts[0]).toContain(
+    "each unchecked item and each question you asked",
+  );
+  expect(prompts[0]).toContain("do not edit repo files, even temporarily");
+  expect(prompts[0]).toContain(
+    "what is still unchecked and the remaining questions",
+  );
+  expect(prompts[0]).toEndWith("not the language of this prompt.");
+});
+
+for (const [off, sent, dropped] of [
+  ["verify-first", "for each question you asked", "unchecked item"],
+  ["ask-first", "Verify each unchecked item now", "each question you asked"],
+] as const) {
+  test(
+    `with ${off} off, an answer that meets both gets the other guard's prompt`,
+    {options: {off}},
+    async ($, on) => {
+      const prompts = engine(on);
+      await $.turn.complete({...answer, answer: both} as never);
+      expect(prompts.length).toBe(1);
+      expect(prompts[0]).toContain(sent);
+      expect(prompts[0]).not.toContain(dropped);
+    },
+  );
+}
