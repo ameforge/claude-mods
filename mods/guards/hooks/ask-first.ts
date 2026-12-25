@@ -1,7 +1,12 @@
 // ask-first: a final reply that asks the user two or more questions gets one
 // follow-up, so the agent settles what a lookup can before handing them over.
+// It stays quiet when every question is a go-ahead, which no lookup can settle.
 const CODE = /^(```|~~~)[^\n]*\n[\s\S]*?^\1[^\n]*$|`[^`\n]*`/gm;
-const QUESTION = /\?(?=[*_)"']*(?:\s|$))/g;
+// A table row, or a bold question answered on its own line, asks the user nothing.
+const ANSWERED = /^[ \t]*\|.*$|^[ \t]*\*\*[^*\n]*\?\*\*(?=[ \t]+\S)/gm;
+const QUESTION = /[^\n?]*\?(?=[*_)"']*(?:\s|$))/g;
+const GO_AHEAD =
+  /(?:muốn|đồng ý|cho phép|duyệt)(?: để| cho)? (?:mình|tôi|em) [^.]*không\?$|(?<!\b(?:what|which|where|when|who|how)\b[^.]*)(?:(?:want|like) me to|\b(?:may|shall) i) [^.]*\?$/i;
 
 export const ASK_REASON =
   "Before the user answers, look up what you can: for each question you asked, check whether a read-only local action " +
@@ -27,5 +32,8 @@ export const BOTH_REASON =
   "No opener and no Checked or Remaining headings. " +
   "Reply in the language of the user's last message, not the language of this prompt.";
 
-export const asksMany = (text: string) =>
-  (text.replace(CODE, "").match(QUESTION)?.length ?? 0) >= 2;
+export const asksMany = (text: string) => {
+  const asked =
+    text.replace(CODE, "").replace(ANSWERED, "").match(QUESTION) ?? [];
+  return asked.length >= 2 && !asked.every((q) => GO_AHEAD.test(q));
+};

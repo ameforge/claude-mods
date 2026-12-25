@@ -16,14 +16,19 @@ const answer = {durationMs: 1000, isAborted: false, reason: "answer"};
 // 2026-12-10 to 12-20: the person asked five times why the agent asked what the docs answered.
 test("ask-first follows up an answer that asks two or more questions", async ($, on) => {
   const prompts = engine(on);
-  for (const text of [
+  const asking = [
     "Plan ready.\n\n1. Which branch?\n2. Should I keep the old flag?",
     "Bạn muốn deploy lên dev không? Hay **staging?**",
-  ]) {
+    "1. **Keep the old flag?** I suggest yes.\n2. **Which branch?** I suggest main.",
+    "Bạn có muốn mình sửa file cấu hình không? Nếu có thì dùng cổng nào?",
+    "Which branch do you want me to use? Where would you like me to deploy it?",
+  ];
+  for (const [i, text] of asking.entries()) {
     await $.turn.complete({...answer, answer: text} as never);
+    expect(prompts.length).toBe(i + 1);
     await $.turn.complete({...answer, answer: "Which one? And when?"} as never);
   }
-  expect(prompts.length).toBe(2);
+  expect(prompts.length).toBe(asking.length);
   expect(prompts[0]).toContain("look up what you can");
   expect(prompts[0]).toContain(
     "Keep as questions only what the user alone can settle",
@@ -31,12 +36,17 @@ test("ask-first follows up an answer that asks two or more questions", async ($,
   expect(prompts[0]).toEndWith("not the language of this prompt.");
 });
 
-test("ask-first leaves one question, code and URLs alone", async ($, on) => {
+// 2026-12-25: a table header and a bold lead-in, each beside one go-ahead question, set off two empty follow-ups.
+test("ask-first leaves one question, code, URLs, self-answered questions and go-aheads alone", async ($, on) => {
   const prompts = engine(on);
   for (const text of [
     "Done. Should I push it?",
     "Run `a?` then:\n```\nx = y ? 1 : 2\nwhat? why?\n```",
     "See https://x.test/?a=1 and https://x.test/?b=2 for details.",
+    "| Job | Safe to rerun? |\n|---|---|\n| backup | yes |\n\nWhich job goes first?",
+    "**Why only this job?** It is the only one that failed.\n\nWhich job goes first?",
+    "Bạn có muốn mình đổi tên file không?\n\nBạn có đồng ý để mình chạy lại job backup không?",
+    "Want me to rename the file? May I rerun the backup job?",
   ]) {
     await $.turn.complete({...answer, answer: text} as never);
   }
