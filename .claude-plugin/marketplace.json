@@ -5,6 +5,7 @@
   "plugins": [
     {"name": "cache-handoff", "source": "./mods/cache-handoff"},
     {"name": "cache-keepalive", "source": "./mods/cache-keepalive"},
+    {"name": "goal-ideas", "source": "./mods/goal-ideas"},
     {"name": "guards", "source": "./mods/guards"},
     {"name": "orca-reload", "source": "./mods/orca-reload"},
     {"name": "port-guard", "source": "./mods/port-guard"},

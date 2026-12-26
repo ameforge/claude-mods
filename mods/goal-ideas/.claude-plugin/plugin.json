@@ -1,0 +1,6 @@
+{
+  "author": {"name": "ame"},
+  "description": "/goal-ideas proposes up to three goals for the work in this conversation, worded so that /goal can finish them, and puts the one you pick in the prompt box.",
+  "name": "goal-ideas",
+  "version": "0.1.0"
+}
