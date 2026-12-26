@@ -26,6 +26,7 @@ test("rg-only blocks recursive grep over the whole tree", async ($, on) => {
     "grep -rn -e foo -e bar ./",
     "grep -r foo C:/",
     "grep -rn foo D:/ws/app",
+    "grep -rn foo 'D:/ws/app'/",
     "grep -rn foo /d/ws/app/",
   ]) {
     const result = await $.tool.call({command, tool: "Bash"});
@@ -47,6 +48,8 @@ test("rg-only lets other commands through", async ($, on) => {
     // 2026-12-22: the | inside the quoted pattern was read as a pipe, which left no path.
     "grep -rnlE 'foo|bar' .claude docs README.md",
     'grep -rn "foo;|bar$" src | head',
+    // 2026-12-26: a REPL script quotes the root alone, which was read as the whole target.
+    "grep -rn foo 'D:/ws/app'/src \"D:/ws/app\"/docs/a.md",
     "grep foo file.txt",
     "cat log | grep -i error",
     "grep -n foo -- -r",

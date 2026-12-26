@@ -24,8 +24,8 @@ const isRecursiveFlag = (token: string) =>
   RECURSIVE_SHORT.test(token) || RECURSIVE_LONG.test(token);
 
 const words = (args: string) =>
-  (args.match(/"[^"]*"|'[^']*'|\S+/g) ?? []).map((word) =>
-    word.replace(/^(["'])([\s\S]*)\1$/, "$2"),
+  (args.match(/(?:"[^"]*"|'[^']*'|[^\s"'])+/g) ?? []).map((word) =>
+    word.replace(/"([^"]*)"|'([^']*)'/g, "$1$2"),
   );
 
 // The paths a grep searches: its operands after the pattern.

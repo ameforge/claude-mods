@@ -76,6 +76,7 @@ test("git-preview stays quiet on commands that keep the work tree", () => {
 test("git-preview follows git -C and a cd before git to the repo they name", () => {
   const dir = (command: string) => destructiveSteps(command)[0]?.dir;
   expect(dir("git -C ../other reset --hard")).toBe("../other");
+  expect(dir("git -C 'D:/ws'/other reset --hard")).toBe("D:/ws/other");
   expect(dir("cd D:/ws/other && git reset --hard")).toBe("D:/ws/other");
   expect(dir("cd D:/ws && cd other; git -C sub clean -fd")).toBe(
     "D:/ws/other/sub",
