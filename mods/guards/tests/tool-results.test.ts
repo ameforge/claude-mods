@@ -125,6 +125,24 @@ test("repeat-error adds a note from the second identical error on", async ($, on
   expect(other.context).toBeUndefined();
 });
 
+// 2026-12-26: seven test runs sent to a file all failed with this text alone, each for its own reason.
+test("repeat-error skips a failure that names no error", async ($, on) => {
+  const text = "Exit code 1\n\n\n(Bash returned no output)";
+  const said = "Exit code 1\nnot found";
+  engine(on, [
+    {isError: true, result: "e", text},
+    {isError: true, result: "e", text},
+    {isError: true, result: "e", text: said},
+    {isError: true, result: "e", text: said},
+  ]);
+  await $.tool.call({tool: TOOL} as never);
+  const mute = await $.tool.call({tool: TOOL} as never);
+  expect(mute.context).toBeUndefined();
+  await $.tool.call({tool: TOOL} as never);
+  const named = await $.tool.call({tool: TOOL} as never);
+  expect(named.context?.join("\n")).toContain("Change the approach");
+});
+
 test("repeat-error adds its note to a guard's repeated deny", async ($, on) => {
   engine(on, []);
   const command = "grep -rn foo .";

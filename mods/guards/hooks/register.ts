@@ -23,7 +23,7 @@ import {
   termReason,
   termWords,
 } from "./private-terms";
-import {errorKey, REPEAT_NOTE} from "./repeat-error";
+import {errorKey, namesError, REPEAT_NOTE} from "./repeat-error";
 import {isRecursiveGrep, RG_REASON} from "./rg-only";
 import {
   dirtyFiles,
@@ -271,6 +271,7 @@ export const register: Register = (on, options) => {
         : JSON.stringify(call);
     const repeated =
       failure !== undefined &&
+      namesError(failure) &&
       failedAgain(errorKey(e.tool, failure)) &&
       !(await offHere($, off)).has("repeat-error");
     if (result.deny !== undefined)
