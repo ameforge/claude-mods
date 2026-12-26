@@ -143,6 +143,38 @@ test("repeat-error skips a failure that names no error", async ($, on) => {
   expect(named.context?.join("\n")).toContain("Change the approach");
 });
 
+// 2026-12-26 replay: of 731 failures called repeats, 116 were on another file and 107 ended differently.
+test("repeat-error counts the same error text on another file as new", async ($, on) => {
+  const failure = {isError: true, result: "e", text: "File does not exist."};
+  engine(on, [failure, failure, failure]);
+  const read = (file_path: string) =>
+    $.tool.call({file_path, tool: TOOL} as never);
+  await read("a.ts");
+  expect((await read("b.ts")).context).toBeUndefined();
+  expect((await read("a.ts")).context?.join("\n")).toContain(
+    "Change the approach",
+  );
+});
+
+test("repeat-error compares the end of a long failure, not only its opening lines", async ($, on) => {
+  const opening = "Exit code 1\n" + "a test that passes\n".repeat(30);
+  const failure = (end: string) => ({
+    isError: true,
+    result: "e",
+    text: opening + end,
+  });
+  engine(on, [
+    failure("expected ECONNRESET"),
+    failure("expected a timeout"),
+    failure("expected ECONNRESET"),
+  ]);
+  await $.tool.call({tool: TOOL} as never);
+  const other = await $.tool.call({tool: TOOL} as never);
+  expect(other.context).toBeUndefined();
+  const again = await $.tool.call({tool: TOOL} as never);
+  expect(again.context?.join("\n")).toContain("Change the approach");
+});
+
 test("repeat-error adds its note to a guard's repeated deny", async ($, on) => {
   engine(on, []);
   const command = "grep -rn foo .";

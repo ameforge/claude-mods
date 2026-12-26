@@ -11,5 +11,8 @@ export const namesError = (text: string) =>
   !/^\s*(?:Exit code \d+)?\s*(?:\(\w+ returned no output\))?\s*$/.test(text);
 
 // Digits and spacing are evened out, so a new line number or timestamp is the same error.
-export const errorKey = (tool: string, text: string) =>
-  `${tool} ${text.replace(/\d+/g, "#").replace(/\s+/g, " ").trim().slice(0, 300)}`;
+// The file and the end count too: "File does not exist" names no file, and failed test runs open alike.
+export const errorKey = (tool: string, text: string, file: string) => {
+  const even = text.replace(/\d+/g, "#").replace(/\s+/g, " ").trim();
+  return [tool, file, even.slice(0, 300), even.slice(-300)].join(" ");
+};

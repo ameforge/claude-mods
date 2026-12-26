@@ -272,7 +272,9 @@ export const register: Register = (on, options) => {
     const repeated =
       failure !== undefined &&
       namesError(failure) &&
-      failedAgain(errorKey(e.tool, failure)) &&
+      failedAgain(
+        errorKey(e.tool, failure, "file_path" in e ? String(e.file_path) : ""),
+      ) &&
       !(await offHere($, off)).has("repeat-error");
     if (result.deny !== undefined)
       return repeated ? {deny: `${result.deny}\n\n${REPEAT_NOTE}`} : result;
