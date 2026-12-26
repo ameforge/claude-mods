@@ -1035,6 +1035,45 @@ test("a resumed cold session of 50k or more gets a Haiku handoff and opens a new
   expect(prompts[0]).toContain("claude --resume session-1");
 });
 
+const ANSWER = "Pick one:\n\n1. Keep the hook.\n2. Drop it.";
+const answered: SessionMessage[] = [
+  ...resumed,
+  {role: "assistant", text: ANSWER, toolUses: []},
+  {
+    role: "assistant",
+    text: "",
+    toolUses: [{input: {}, text: "", tool: "Read", tool_use_id: "u2"}],
+  },
+];
+
+test("the prompt after a Haiku handoff carries Claude's last answer word for word", async ($, on) => {
+  const clock = mock.clock(on, {now: LAST_REPLY_AT + 20 * 60 * MINUTE});
+  const {prompts} = engine(on, lastReply(80_000), {messages: answered});
+  await resume($, clock);
+  await $.prompt.submit({
+    origin: {kind: "composer"},
+    text: "ok to 2",
+    wait: false,
+  });
+  expect(prompts[0]).toContain("rebuilt body");
+  expect(prompts[0]).toContain(ANSWER);
+  expect(prompts[0]).toEndWith("ok to 2");
+});
+
+test(
+  "a handoff forked over the warm cache keeps Claude's last answer word for word",
+  warm(),
+  async ($, on) => {
+    const clock = mock.clock(on);
+    const {store} = engine(on, cacheWrite("1h"), {messages: answered});
+    await oneTurn($);
+    await clock.advance(55 * MINUTE);
+    expect(store.get("handoff:session-1")).toMatchObject({
+      text: expect.stringContaining(ANSWER),
+    });
+  },
+);
+
 const quietCases: [string, number, number][] = [
   ["a session resumed while its cache is warm", 30 * MINUTE, 80_000],
   ["a cold session under 50k", 20 * 60 * MINUTE, 20_000],

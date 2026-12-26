@@ -240,6 +240,16 @@ const readTier = async ($: EngineInterface): Promise<CacheTier> => {
   }
 };
 
+// A note rewords the last answer, which a short reply such as "ok to 2" points at.
+const withLastAnswer = (note: string, messages: readonly SessionMessage[]) => {
+  const answer = messages
+    .findLast((m) => m.role === "assistant" && m.text.trim() !== "")
+    ?.text.trim();
+  return answer === undefined
+    ? note
+    : `${note}\n\nClaude's last answer, word for word:\n\n${answer}`;
+};
+
 const writeHandoff = async ($: EngineInterface, now: number) => {
   const forked = await $.model.fork({prompt: HANDOFF_PROMPT});
   if (!forked.isAnswered) {
@@ -261,7 +271,7 @@ const writeHandoff = async ($: EngineInterface, now: number) => {
   }
   const stored: StoredHandoff = {
     cwd: await $.session.cwd(),
-    text: forked.text,
+    text: withLastAnswer(forked.text, await $.session.messages()),
     writtenAt: now,
   };
   await $.store.set(storeKey(await $.session.id()), stored);
@@ -615,7 +625,8 @@ const buildHandoff = async ($: EngineInterface, key: string, now: number) => {
   const turnStarts = idle.turnStarts;
   let isOffered = false;
   try {
-    const transcript = filteredTranscript(await $.session.messages());
+    const messages = await $.session.messages();
+    const transcript = filteredTranscript(messages);
     if (transcript === "") {
       $.ui.log("cache-handoff: no messages to build a handoff from");
       return;
@@ -657,7 +668,7 @@ const buildHandoff = async ($: EngineInterface, key: string, now: number) => {
     }
     const stored: StoredHandoff = {
       cwd: await $.session.cwd(),
-      text: reply.text,
+      text: withLastAnswer(reply.text, messages),
       writtenAt: now,
     };
     await $.store.set(key, stored);
