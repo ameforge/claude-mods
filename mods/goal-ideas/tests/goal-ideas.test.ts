@@ -102,13 +102,15 @@ test("the picked goal goes in the prompt box on one line and is not run", async 
   expect(seen.ran).toEqual([]);
 });
 
-test("each goal is shown in full with what it leaves out", async ($, on) => {
+test("each goal and each thing it leaves out is logged on its own line", async ($, on) => {
   const seen = engine(on, THREE, "1. Next step");
   await goalIdeas($);
-  expect(seen.logs.length).toBe(3);
-  expect(seen.logs[1]).toBe(
-    "2. Whole task: pnpm test exits 0, output shown\n   Outside the goal: push",
-  );
+  expect(seen.logs).toEqual([
+    "1. Next step: the parser test passes",
+    "2. Whole task: pnpm test exits 0, output shown",
+    "   Outside the goal: push",
+    "3. Whole ticket: every item is done",
+  ]);
 });
 
 test("text typed under Other becomes the goal", async ($, on) => {

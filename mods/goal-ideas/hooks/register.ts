@@ -53,11 +53,10 @@ const readGoals = (reply: string) => {
 
 const labelOf = (goal: Goal, index: number) => `${index + 1}. ${goal.scope}`;
 
-const describe = (goal: Goal, index: number) =>
-  [
-    `${labelOf(goal, index)}: ${goal.condition}`,
-    ...goal.outside.map((item) => `   Outside the goal: ${item}`),
-  ].join("\n");
+const describe = (goal: Goal, index: number) => [
+  `${labelOf(goal, index)}: ${goal.condition}`,
+  ...goal.outside.map((item) => `   Outside the goal: ${item}`),
+];
 
 const askGoals = async ($: EngineInterface) => {
   $.ui.status("goal-ideas: reading the conversation");
@@ -104,7 +103,8 @@ const goalIdeas = async ($: EngineInterface) => {
     return "No goals proposed: the model's reply could not be read. Run the command again.";
   if (goals.length === 0) return "No work in progress to propose a goal for.";
 
-  for (const [index, goal] of goals.entries()) $.ui.log(describe(goal, index));
+  // $.ui.log draws one line, so a line break in its text shows as a stray character.
+  for (const line of goals.flatMap(describe)) $.ui.log(line);
   const condition = await pick($, goals);
   return condition === undefined ? "No goal picked." : fillBox($, condition);
 };

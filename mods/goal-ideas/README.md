@@ -9,7 +9,7 @@
 3. Pick one. It goes in the prompt box as `/goal ...`, and nothing runs yet.
 4. Edit it if needed, then press Enter to set it.
 
-Text typed under Other is used as the goal. When only one goal fits, it goes straight in the box. When the box already holds a draft, the draft stays and the goal is printed for you to copy.
+Text typed under Other is used as the goal. When only one goal fits, it goes straight in the box. When the box already holds a draft, Claude Code asks you to send, clear or stash it (ctrl+s) before you can pick; with a single goal, the draft stays and the goal is printed for you to copy.
 
 ## What a proposed goal holds
 
