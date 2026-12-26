@@ -8,7 +8,9 @@ export const REPEAT_NOTE =
 // A failed command that printed nothing leaves only its exit code, which does
 // not tell one error from another.
 export const namesError = (text: string) =>
-  !/^\s*(?:Exit code \d+)?\s*(?:\(\w+ returned no output\))?\s*$/.test(text);
+  !/^\s*(?:Exit code \d+)?\s*(?:\(\w+ returned no output\))?\s*$/.test(
+    text.replace(/<\/?tool_use_error>/g, ""),
+  );
 
 // Digits and spacing are evened out, so a new line number or timestamp is the same error.
 // The file and the end count too: "File does not exist" names no file, and failed test runs open alike.

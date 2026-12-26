@@ -127,17 +127,24 @@ test("repeat-error adds a note from the second identical error on", async ($, on
 
 // 2026-12-26: seven test runs sent to a file all failed with this text alone, each for its own reason.
 test("repeat-error skips a failure that names no error", async ($, on) => {
-  const text = "Exit code 1\n\n\n(Bash returned no output)";
   const said = "Exit code 1\nnot found";
-  engine(on, [
-    {isError: true, result: "e", text},
-    {isError: true, result: "e", text},
-    {isError: true, result: "e", text: said},
-    {isError: true, result: "e", text: said},
-  ]);
-  await $.tool.call({tool: TOOL} as never);
-  const mute = await $.tool.call({tool: TOOL} as never);
-  expect(mute.context).toBeUndefined();
+  // A Bash call sent by hand, then one sent from a REPL script.
+  const mutes = [
+    "Exit code 1\n\n\n(Bash returned no output)",
+    "<tool_use_error>Exit code 1</tool_use_error>",
+  ];
+  engine(
+    on,
+    [...mutes, said].flatMap((text) => {
+      const failure = {isError: true, result: "e", text};
+      return [failure, failure];
+    }),
+  );
+  for (const _ of mutes) {
+    await $.tool.call({tool: TOOL} as never);
+    const mute = await $.tool.call({tool: TOOL} as never);
+    expect(mute.context).toBeUndefined();
+  }
   await $.tool.call({tool: TOOL} as never);
   const named = await $.tool.call({tool: TOOL} as never);
   expect(named.context?.join("\n")).toContain("Change the approach");
