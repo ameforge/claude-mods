@@ -7,7 +7,7 @@ import {
   SETTINGS_FILES,
 } from "./allowed";
 import {ASK_REASON, asksMany, BOTH_REASON} from "./ask-first";
-import {bigOutputNote, fillsContext, resultSize} from "./big-output";
+import {bigOutputNote, fillsContext, shortenResults} from "./big-output";
 import {type Run, resolveDir} from "./command-line";
 import {GIT_REASON, labOrigin, needsGitAsk} from "./git-ask";
 import {PREVIEW_REASON, previewFiles, previewQuestion} from "./git-preview";
@@ -236,20 +236,23 @@ export const register: Register = (on, options) => {
     return count >= 2;
   };
 
-  // big-output: a REPL or Poll result raises no tool.call, so its size is read
-  // from the row it adds to the conversation and noted on that loop's next call.
-  const longRows = new Map<string, string>();
-  on("session.append", {door: "tool-result"}, (_$, e, next) => {
+  // big-output: a REPL or Poll result raises no tool.call, so it is shortened in
+  // the row it adds to the conversation. A failed save throws, and the engine
+  // then skips this hook and keeps the row whole.
+  on("session.append", {door: "tool-result"}, async ($, e, next) => {
     const tool = e.origin.kind === "tool" ? e.origin.tool : "";
-    if (tool === "REPL" || tool === "Poll") {
-      const size = resultSize(e.message.content);
-      if (fillsContext("", size))
-        longRows.set(
-          e.agentId ?? "",
-          bigOutputNote(size, `The last ${tool} result`),
-        );
-    }
-    return next(e);
+    if (tool !== "REPL" && tool !== "Poll") return next(e);
+    if ((await offHere($, off)).has("big-output")) return next(e);
+    const save = async (name: string, text: string) => {
+      const dir =
+        (await $.env.get("TEMP")) ?? (await $.env.get("TMPDIR")) ?? "/tmp";
+      const path = `${dir.replaceAll("\\", "/")}/guards-big-output/${name}.txt`;
+      await $.fs.write(path, text);
+      return path;
+    };
+    const {content} = e.message;
+    const short = await shortenResults(content, save);
+    return next({...e, message: {...e.message, content: short}});
   });
 
   // Registered first, so it is the outermost hook and reads every result,
@@ -273,15 +276,11 @@ export const register: Register = (on, options) => {
     if (result.deny !== undefined)
       return repeated ? {deny: `${result.deny}\n\n${REPEAT_NOTE}`} : result;
     const size = result.text?.length ?? 0;
-    const earlier = longRows.get(e.agentId ?? "");
-    longRows.delete(e.agentId ?? "");
-    const bigNote =
-      earlier ??
-      (fillsContext(e.tool_use_id, size) ? bigOutputNote(size) : undefined);
+    const isBig = fillsContext(e.tool_use_id, size);
     const notes = [
       ...(repeated ? [REPEAT_NOTE] : []),
-      ...(bigNote && !(await offHere($, off)).has("big-output")
-        ? [bigNote]
+      ...(isBig && !(await offHere($, off)).has("big-output")
+        ? [bigOutputNote(size)]
         : []),
     ];
     return notes.length
