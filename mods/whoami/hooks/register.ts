@@ -1,7 +1,7 @@
 import type {EngineInterface, Register} from "claude-code";
 
 // No $.session API names the session; ListAgents' text is the only source.
-const NAME = /This session is (\S+) \[(\w+)\]/;
+const NAME = /This session is (.+?) \[\w+\]/;
 
 const lookUpName = async ($: EngineInterface) => {
   try {

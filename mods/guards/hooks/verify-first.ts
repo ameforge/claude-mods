@@ -1,30 +1,25 @@
-// verify-first: a final reply that lists unchecked items is blocked once, so
-// the agent checks what it can before handing the list over.
-// START: the phrase opens a line or sentence (after an optional bullet, number, heading,
-// bold marker, or a first-person subject such as "Mình vẫn" or "I").
-// LABEL: the phrase sits in the first 40 chars of a line and ends in a colon.
-// Neither fires when "none" or "không có" follows the colon, nor on a phrase quoted mid-sentence.
+// verify-first: a final reply that lists unchecked items gets one follow-up
+// prompt, so the agent checks what it can before handing the list over.
+// The phrase must label a list: within the first 40 chars of a line, ending in a colon,
+// and not followed by "none" or "không có". A lone sentence such as "I didn't check X" does not fire.
 const UNCHECKED =
   "(?:chưa (?:được )?(?:kiểm tra|đối chiếu|xác minh|check|test)|not (?:checked|done|verified|tested)" +
   "|(?:did not|didn't|have not|haven't) (?:check(?:ed)?|verif(?:y|ied)|test(?:ed)?))";
-const SUBJECT = String.raw`(?:(?:mình|tôi|em|i)[ \t]+(?:(?:vẫn|cũng|còn)[ \t]+)?)?`;
 const NONE = String.raw`[ \t]*(?:\*\*|__)?[ \t]*(?:không có|none|nothing|n\/a)`;
-const START = new RegExp(
-  String.raw`(?:^|[.!?][ \t]+)[ \t]*(?:[-*+]|\d+[.)]|#+)?[ \t]*(?:\*\*|__)?[ \t]*${SUBJECT}${UNCHECKED}(?![^:\n]{0,20}:${NONE})`,
-  "im",
-);
 const LABEL = new RegExp(
   String.raw`^.{0,40}?${UNCHECKED}[^:\n]{0,20}:(?!${NONE})`,
   "im",
 );
 export const VERIFY_REASON =
-  "For each unchecked item, verify it now if a read-only or local action in this session can " +
-  "(read code, run tests or scripts locally, read-only MCP or DB query). Verifying means reading only: " +
-  "an item that is an action not yet done (assign, comment, update a ticket, commit, push) stays in " +
-  "the list as a question to the user. Never write to external " +
-  "systems, deploy, or access production to verify; for those, keep the item and ask the user one " +
-  "question. Then rewrite the list with only what remains and why. " +
+  "Verify each unchecked item now if a read-only local action can: read code, run existing tests or scripts, " +
+  "or a read-only MCP or DB query, with any helper script in the scratchpad. Verifying means reading only: " +
+  "do not edit repo files, even temporarily, and do not message other sessions or agents, write to external " +
+  "systems or touch production. An action not yet done (assign, comment, commit, push) stays in the list as a question to the user.\n" +
+  "If a check showed an earlier claim was wrong, or found a fact that changes a conclusion or next step, rewrite " +
+  "your previous answer in full as one answer: corrected claims and each result where it belongs, with how you " +
+  "checked it, then what remains as a question. Otherwise write one line on what you checked and how, or that " +
+  "nothing could be checked locally, and do not repeat questions already asked. No opener and no Checked or " +
+  "Remaining headings. If there is no list of unchecked items, say so in one line. " +
   "Reply in the language of the user's last message, not the language of this prompt.";
 
-export const listsUnchecked = (text: string) =>
-  START.test(text) || LABEL.test(text);
+export const listsUnchecked = (text: string) => LABEL.test(text);

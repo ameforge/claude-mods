@@ -7,6 +7,12 @@ export const PRIVATE_REASON =
   "This is a lab repo, so its content is public, and the text holds a private term from the " +
   "guards privateTerms setting. Replace it with a made-up example (ABC-101, acme), then try again.";
 
+// The deny for text holding a private term, naming the term so it can be found.
+export const termReason = (text: string, terms: RegExp | null) => {
+  const term = terms ? text.match(terms)?.[0] : undefined;
+  return term ? `${PRIVATE_REASON} The term: ${term}.` : PRIVATE_REASON;
+};
+
 const escapeTerm = (term: string) =>
   term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 

@@ -1,5 +1,6 @@
 import type {
   EngineInterface,
+  PromptMedia,
   Register,
   SessionMessage,
   Timer,
@@ -26,6 +27,12 @@ const TIER_SCAN_ROWS = 400;
 const STORE_MAX_AGE_MS = 7 * 24 * 60 * MINUTE_MS;
 const STORE_PREFIX = "handoff:";
 const NO_HANDOFF = "NO_HANDOFF";
+const IMAGE_TAG = /\[Image #\d+\]/g;
+
+// A model that opens with the Ticket: line HANDOFF_PROMPT asks for may still
+// mean the work is finished.
+const isFinished = (reply: string) =>
+  reply.replace(/^[\s*_`#>-]*Ticket\b.*\n?/i, "").trim() === NO_HANDOFF;
 // How long Haiku may take on a handoff before the held prompts go back.
 const REBUILD_TIMEOUT_MS = 2 * MINUTE_MS;
 
@@ -34,6 +41,8 @@ const HANDOFF_PROMPT = [
   "Write a handoff note so a fresh session can resume this work without the transcript.",
   "Cover: the goal, what is done, decisions made and why, files and paths touched,",
   "open questions, and the exact next step. Plain Markdown, at most 400 words, no preamble.",
+  "Open with one line, Ticket: KEY, naming the Jira ticket this session works on now, the most specific one (a subtask over its parent),",
+  "or Ticket: none when the work is not about a ticket.",
   `If the work is finished and nothing is left to resume, reply with exactly ${NO_HANDOFF} and nothing else.`,
 ].join(" ");
 
@@ -66,7 +75,13 @@ const idle = {
   // plugin's such as cache-keepalive's: the cache goes cold one TTL after the
   // later of this and the last turn.
   forkedAt: undefined as number | undefined,
-  heldPrompts: [] as {text: string; isRelayed: boolean}[],
+  heldPrompts: [] as {
+    // Where the prompt's images and files were saved, for the resend to name.
+    files: readonly string[];
+    isMediaLost: boolean;
+    isRelayed: boolean;
+    text: string;
+  }[],
   isArmed: false,
   isColdHandled: false,
   isDisabled: false,
@@ -81,6 +96,9 @@ const idle = {
   isRebuilding: false,
   isWriting: false,
   lastTurnEndAt: undefined as number | undefined,
+  // The conversation the mod's own /clear ends, whose session.end is no
+  // person's /clear.
+  modClearedId: undefined as string | undefined,
   // The handoff the next typed prompt of the new conversation carries, and
   // the store key it came from.
   pendingHandoff: undefined as string | undefined,
@@ -222,6 +240,16 @@ const readTier = async ($: EngineInterface): Promise<CacheTier> => {
   }
 };
 
+// A note rewords the last answer, which a short reply such as "ok to 2" points at.
+const withLastAnswer = (note: string, messages: readonly SessionMessage[]) => {
+  const answer = messages
+    .findLast((m) => m.role === "assistant" && m.text.trim() !== "")
+    ?.text.trim();
+  return answer === undefined
+    ? note
+    : `${note}\n\nClaude's last answer, word for word:\n\n${answer}`;
+};
+
 const writeHandoff = async ($: EngineInterface, now: number) => {
   const forked = await $.model.fork({prompt: HANDOFF_PROMPT});
   if (!forked.isAnswered) {
@@ -236,14 +264,14 @@ const writeHandoff = async ($: EngineInterface, now: number) => {
     return;
   }
   idle.forkedAt = now;
-  if (forked.text.trim() === NO_HANDOFF) {
+  if (isFinished(forked.text)) {
     idle.isFinished = true;
     $.ui.log("cache-handoff: the work is finished, no handoff kept");
     return;
   }
   const stored: StoredHandoff = {
     cwd: await $.session.cwd(),
-    text: forked.text,
+    text: withLastAnswer(forked.text, await $.session.messages()),
     writtenAt: now,
   };
   await $.store.set(storeKey(await $.session.id()), stored);
@@ -275,6 +303,12 @@ const showNotice = ($: EngineInterface, text: string) => {
   $.ui.status(text);
 };
 
+const endGap = () => {
+  idle.transcriptPath = undefined;
+  idle.lastTurnEndAt = undefined;
+  idle.isArmed = false;
+};
+
 // Swaps the cold conversation for a new one that the handoff opens, named
 // after the old one, so the next prompt caches the handoff, not the transcript.
 const startFromHandoff = async (
@@ -286,11 +320,10 @@ const startFromHandoff = async (
   const oldId = await $.session.id();
   // Named before the clear, so the new conversation gets a name worth
   // recognising.
-  const title = await nameSession(await transcriptIo($));
+  const title = await nameSession(await transcriptIo($), stored.text);
+  idle.modClearedId = oldId;
   await $.command.run({command: "clear"});
-  idle.transcriptPath = undefined;
-  idle.lastTurnEndAt = undefined;
-  idle.isArmed = false;
+  endGap();
   // Kept under the new conversation's id, so a Claude Code restarted before
   // its first prompt still shows and carries the handoff.
   const newKey = storeKey(await $.session.id());
@@ -314,6 +347,20 @@ const startFromHandoff = async (
   await carryHandoff($, newKey, stored, oldId);
 };
 
+// The command that reopens a conversation in the permission mode of this one.
+const resumeCommand = async ($: EngineInterface, id: string) => {
+  const command = `claude --resume ${id}`;
+  // This runs after /clear, so a failed read must not lose the handoff.
+  try {
+    const mode = await $.state.get({key: "mode", plugin: "engine"});
+    return mode.value === "bypassPermissions"
+      ? `${command} --dangerously-skip-permissions`
+      : command;
+  } catch {
+    return command;
+  }
+};
+
 // Readies the new conversation's first typed prompt to carry the handoff, and
 // shows the handoff on its screen, which is otherwise blank.
 const carryHandoff = async (
@@ -322,12 +369,13 @@ const carryHandoff = async (
   stored: StoredHandoff,
   oldId: string,
 ) => {
+  const reopen = await resumeCommand($, oldId);
   idle.pendingKey = key;
   idle.pendingHandoff = [
     `<handoff from="session ${oldId}" written="${dateTime(stored.writtenAt)}">`,
     stored.text,
     "</handoff>",
-    `The previous conversation is still there: claude --resume ${oldId}`,
+    `The previous conversation is still there: ${reopen}`,
   ].join("\n");
   // A notice the model never reads, since the first prompt already carries it.
   try {
@@ -336,7 +384,7 @@ const carryHandoff = async (
       "",
       stored.text,
       "",
-      `Full conversation: claude --resume ${oldId}`,
+      `Full conversation: ${reopen}`,
     ].join("\n");
     const appended = await $.session.append({
       message: {content: [{text: notice, type: "text"}], type: "system"},
@@ -486,35 +534,103 @@ const withPendingHandoff = async ($: EngineInterface, text: string) => {
   return carried;
 };
 
+// The box keeps the spaces typed around a prompt, so they go with it.
+const withoutLine = (text: string, prompt: {text: string}) => {
+  const typed = prompt.text.trim().replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
+  return `\n${text}\n`
+    .replace(new RegExp(`\\n[^\\S\\n]*${typed}[^\\S\\n]*\\n`), "\n")
+    .slice(1, -1);
+};
+
+// Claude Code puts a dropped prompt back in the box; the mod keeps its own copy.
+const takeOutOfBox = async (
+  $: EngineInterface,
+  held: (typeof idle.heldPrompts)[number],
+) => {
+  const box = await $.prompt.read();
+  if (!idle.heldPrompts.includes(held)) return;
+  const text = withoutLine(box.text, held);
+  if (text !== box.text) await $.prompt.fill({text});
+};
+
+// A plugin's prompt carries no attachments, so the resend names each saved file
+// where its tag stood.
+export const withFiles = (text: string, files: readonly string[]) => {
+  const left = files.map((path) => `[Attached file, read it: ${path}]`);
+  const named = text.replace(IMAGE_TAG, (tag) => left.shift() ?? tag);
+  return [named, ...left].join("\n");
+};
+
+// Where the attachments were saved, or undefined when one could not be kept.
+const saveMedia = async (
+  $: EngineInterface,
+  attachments: readonly {id?: string}[],
+) => {
+  const files: string[] = [];
+  try {
+    for (const {id} of attachments) {
+      if (id === undefined) return undefined;
+      let base64 = "";
+      let mediaType = "";
+      let offset: number | undefined = 0;
+      while (offset !== undefined) {
+        const slice: PromptMedia = await $.prompt.media({id, offset});
+        if (slice.base64 === undefined) return undefined;
+        base64 += slice.base64;
+        mediaType = slice.mediaType;
+        offset = slice.next;
+      }
+      const dir =
+        (await $.env.get("TEMP")) ?? (await $.env.get("TMPDIR")) ?? "/tmp";
+      const path = `${dir}/cache-handoff-${id}.${mediaType.split("/")[1]}`;
+      await $.fs.write(path, {base64});
+      files.push(path);
+    }
+    return files;
+  } catch (error) {
+    $.ui.log(`cache-handoff: could not save an image: ${errorText(error)}`);
+    return undefined;
+  }
+};
+
 // Prompts held while Haiku wrote are sent again, so one Enter is enough. Only
 // with a handoff offered (notice) does a typed one go back to the box, so the
-// person can pick /handoff now over the old conversation.
+// person can pick /handoff now over the old conversation, and one whose image
+// or file could not be saved, so the person adds it again.
 const returnHeldPrompts = async (
   $: EngineInterface,
   isHandoffOffered: boolean,
 ) => {
   const held = idle.heldPrompts;
   idle.heldPrompts = [];
-  const toBox = isHandoffOffered ? held.filter((p) => !p.isRelayed) : [];
+  const toBox = held.filter(
+    (p) => !p.isRelayed && (isHandoffOffered || p.isMediaLost),
+  );
+  const sent = held.filter((p) => !toBox.includes(p));
   // The mod's own submit skips its own prompt.submit hook, so it carries the
   // handoff here.
-  for (const prompt of held.filter((p) => !toBox.includes(p)))
+  for (const prompt of sent)
     void $.prompt
-      .submit({asUser: true, text: await withPendingHandoff($, prompt.text)})
+      .submit({
+        asUser: true,
+        text: await withPendingHandoff($, withFiles(prompt.text, prompt.files)),
+      })
       .catch((error) =>
         $.ui.log(
           `cache-handoff: could not send the held prompt again: ${errorText(error)}`,
         ),
       );
-  const typed = toBox.map((p) => p.text).join("\n\n");
-  if (typed === "") return;
+  // Claude Code puts dropped prompts back one per line; take out those sent.
   const box = await $.prompt.read();
-  if (box.text.includes(typed)) return;
-  const filled = await $.prompt.fill({
-    text: box.text.trim() === "" ? typed : `${typed}\n\n${box.text}`,
-  });
+  const draft = sent.filter((p) => !p.isRelayed).reduce(withoutLine, box.text);
+  const typed = toBox
+    .filter((p) => !draft.includes(p.text))
+    .map((p) => withFiles(p.text, p.files));
+  const text = [...typed, ...(draft.trim() === "" ? [] : [draft])].join("\n\n");
+  if (text === box.text) return;
+  const filled = await $.prompt.fill({text});
   if (!filled.isFilled)
-    $.ui.log(`cache-handoff: could not put the held prompt back:\n\n${typed}`);
+    $.ui.log(`cache-handoff: could not update the prompt box to:\n\n${text}`);
 };
 
 // Haiku writes the handoff from the transcript, never the session's model,
@@ -524,7 +640,8 @@ const buildHandoff = async ($: EngineInterface, key: string, now: number) => {
   const turnStarts = idle.turnStarts;
   let isOffered = false;
   try {
-    const transcript = filteredTranscript(await $.session.messages());
+    const messages = await $.session.messages();
+    const transcript = filteredTranscript(messages);
     if (transcript === "") {
       $.ui.log("cache-handoff: no messages to build a handoff from");
       return;
@@ -559,14 +676,14 @@ const buildHandoff = async ($: EngineInterface, key: string, now: number) => {
       );
       return;
     }
-    if (reply.text.trim() === NO_HANDOFF) {
+    if (isFinished(reply.text)) {
       clearNotice($);
       $.ui.log("cache-handoff: the work is finished, no handoff built");
       return;
     }
     const stored: StoredHandoff = {
       cwd: await $.session.cwd(),
-      text: reply.text,
+      text: withLastAnswer(reply.text, messages),
       writtenAt: now,
     };
     await $.store.set(key, stored);
@@ -612,8 +729,39 @@ const isColdPrompt = async ($: EngineInterface) =>
   idle.lastTurnEndAt !== undefined &&
   (await $.clock.now()) >= coldAt(idle.lastTurnEndAt);
 
+const startRebuild = async ($: EngineInterface) => {
+  idle.isArmed = false;
+  idle.isColdHandled = true;
+  idle.isRebuilding = true;
+  const now = await $.clock.now();
+  const key = storeKey(await $.session.id());
+  // After the hook, so /clear finds the session idle.
+  $.clock.after(0, () => {
+    void buildHandoff($, key, now).catch((error) =>
+      $.ui.log(`cache-handoff: could not build a handoff: ${errorText(error)}`),
+    );
+  });
+};
+
+const COMPACT_SKIP_REASON =
+  "The cache is cold, so Haiku writes a handoff instead of a full-price compaction.";
+
 const HOLD_REASON =
-  "cache-handoff is building a handoff from the transcript; this prompt comes back once it is ready.";
+  "cache-handoff is building a handoff from the transcript and takes this prompt on once it is ready; no need to send it again.";
+
+const HOLD_MEDIA_REASON =
+  "cache-handoff is building a handoff from the transcript. Its attachments are not kept, so this prompt comes back to the box once the handoff is ready: add them again and send it.";
+
+const LOST_IMAGE_REASON =
+  "cache-handoff: an [Image #N] tag in this prompt is only text now, since its image was not kept through the handoff. Delete the tag, paste the image again and send it.";
+
+// A held prompt comes back to the box as text, its image tags tied to no image.
+const isImageLost = (e: {
+  text: string;
+  attachments?: readonly {type: string}[];
+}) =>
+  (e.text.match(IMAGE_TAG)?.length ?? 0) >
+  (e.attachments?.filter((a) => a.type === "image").length ?? 0);
 
 const handoffIfDue = async ($: EngineInterface, now: number) => {
   if (
@@ -851,31 +999,39 @@ export const register: Register = (on, options) => {
       e.command === undefined &&
       idle.pendingHandoff === undefined
     ) {
-      if (!idle.isRebuilding && (await isColdPrompt($))) {
-        idle.isArmed = false;
-        idle.isColdHandled = true;
-        idle.isRebuilding = true;
-        const now = await $.clock.now();
-        const key = storeKey(await $.session.id());
-        // After the hook, so /clear finds the session idle.
-        $.clock.after(0, () => {
-          void buildHandoff($, key, now).catch((error) =>
-            $.ui.log(
-              `cache-handoff: could not build a handoff: ${errorText(error)}`,
-            ),
-          );
-        });
-      }
+      if (!idle.isRebuilding && (await isColdPrompt($))) await startRebuild($);
+      const saved = idle.isRebuilding
+        ? await saveMedia($, e.attachments ?? [])
+        : [];
+      // Checked again: a rebuild that ended meanwhile has sent the held prompts.
       if (idle.isRebuilding) {
-        idle.heldPrompts.push({
-          isRelayed: e.origin.kind === "plugin",
+        const isRelayed = e.origin.kind === "plugin";
+        // Enter pressed again on the prompt the engine put back, edited or
+        // not, replaces it and keeps its saved files.
+        const replaced = idle.heldPrompts.filter(
+          (p) => !p.isRelayed && !isRelayed && e.text.includes(p.text),
+        );
+        const isMediaLost = saved === undefined;
+        const held = {
+          files: saved?.length ? saved : replaced.flatMap((p) => p.files),
+          isMediaLost,
+          isRelayed,
           text: e.text,
-        });
+        };
+        idle.heldPrompts = [
+          ...idle.heldPrompts.filter((p) => !replaced.includes(p)),
+          held,
+        ];
+        if (!isRelayed)
+          $.clock.after(0, () => {
+            void takeOutOfBox($, held).catch((error) =>
+              $.ui.log(
+                `cache-handoff: could not empty the prompt box: ${errorText(error)}`,
+              ),
+            );
+          });
         return {
-          drop:
-            e.attachments === undefined || e.attachments.length === 0
-              ? HOLD_REASON
-              : `${HOLD_REASON} Its attachments are not kept, so add them again.`,
+          drop: isMediaLost ? HOLD_MEDIA_REASON : HOLD_REASON,
         };
       }
     }
@@ -887,6 +1043,8 @@ export const register: Register = (on, options) => {
     ) {
       return next(e);
     }
+    if (e.origin.kind === "composer" && isImageLost(e))
+      return {drop: LOST_IMAGE_REASON};
     return next({...e, text: await withPendingHandoff($, e.text)});
   }).catch((_$, e, next) =>
     // While Haiku writes, a broken hook must not let the prompt in.
@@ -946,6 +1104,42 @@ export const register: Register = (on, options) => {
       reply.usage.cache_read_input_tokens >= MIN_CACHE_READ_TOKENS
     )
       idle.forkedAt = Math.max(idle.forkedAt ?? 0, at);
+    return result;
+  }).catch((_$, e, next) => next(e));
+
+  // A /clear the person types opens an unrelated conversation: the old gap and
+  // any handoff waiting for a first prompt end with it.
+  on("session.end", (_$, e, next) => {
+    if (e.reason === "clear" && e.sessionId !== idle.modClearedId) {
+      endGap();
+      idle.pendingHandoff = undefined;
+      idle.pendingKey = undefined;
+    }
+    return next(e);
+  }).catch((_$, e, next) => next(e));
+
+  // A /compact on a cold cache would re-read the whole transcript at full price.
+  // Hooked here, since cc-plugin-sec-default skips this plugin's session.compact.
+  on("command.run", {command: "compact"}, async ($, e, next) => {
+    if (idle.isRebuilding || (await isColdPrompt($))) {
+      if (!idle.isRebuilding) await startRebuild($);
+      return {text: COMPACT_SKIP_REASON};
+    }
+    // Before it runs: a prompt queued behind it can arrive ahead of its result.
+    endGap();
+    return next(e);
+  }).catch((_$, e, next) => next(e));
+
+  // A compaction a plugin or the engine ran has already paid to read the cold
+  // transcript, so its gap needs no handoff.
+  on("session.compact", async (_$, e, next) => {
+    const result = await next(e);
+    if (
+      e.agentId === undefined &&
+      e.trigger !== "precompute" &&
+      result.messages !== undefined
+    )
+      endGap();
     return result;
   }).catch((_$, e, next) => next(e));
 

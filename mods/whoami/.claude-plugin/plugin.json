@@ -2,5 +2,5 @@
   "author": {"name": "ame"},
   "description": "/whoami prints this session's name, the address other sessions use with SendMessage.",
   "name": "whoami",
-  "version": "0.2.0"
+  "version": "0.2.1"
 }

@@ -30,6 +30,26 @@ test("git-preview lists the files a destructive git command would touch", async 
   expect(await files("git status && git clean -fd")).toEqual(["tmp.log"]);
 });
 
+// 2026-12-22: a reset in a scratch clone raised the Run or Cancel dialog.
+test("git-preview skips a repo in the session scratchpad", async () => {
+  const pad = "C:/Users/me/AppData/Local/Temp/claude/s/1/scratchpad";
+  const files = (command: string) => previewFiles(command, CWD, run);
+  expect(await files(`git -C ${pad}/clone reset --hard`)).toEqual([]);
+  expect(await files(`cd ${pad}/clone && git clean -fd`)).toEqual([]);
+  expect(
+    await files("git -C /tmp/claude-1/x/scratchpad/c reset --hard"),
+  ).toEqual([]);
+  expect(
+    await files(`cd ${pad}/clone && git -C D:/ws/app reset --hard`),
+  ).toHaveLength(2);
+  expect(
+    await files(`git -C ${pad}/../../../../app reset --hard`),
+  ).toHaveLength(2);
+  expect(await files("git -C D:/ws/scratchpad/app reset --hard")).toHaveLength(
+    2,
+  );
+});
+
 test("git-preview names a renamed file by its new path", async () => {
   const renamed = () =>
     Promise.resolve({exitCode: 0, stdout: "R  new.ts\0old.ts\0"});
@@ -56,6 +76,7 @@ test("git-preview stays quiet on commands that keep the work tree", () => {
 test("git-preview follows git -C and a cd before git to the repo they name", () => {
   const dir = (command: string) => destructiveSteps(command)[0]?.dir;
   expect(dir("git -C ../other reset --hard")).toBe("../other");
+  expect(dir("git -C 'D:/ws'/other reset --hard")).toBe("D:/ws/other");
   expect(dir("cd D:/ws/other && git reset --hard")).toBe("D:/ws/other");
   expect(dir("cd D:/ws && cd other; git -C sub clean -fd")).toBe(
     "D:/ws/other/sub",

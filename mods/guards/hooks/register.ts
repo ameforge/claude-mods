@@ -1,20 +1,29 @@
 import type {EngineInterface, Register} from "claude-code";
-import {allowRules, isAllowed, SETTINGS_FILES} from "./allowed";
+import {
+  allowRules,
+  askingCalls,
+  isAllowed,
+  repoOff,
+  SETTINGS_FILES,
+} from "./allowed";
+import {ASK_REASON, asksMany, BOTH_REASON} from "./ask-first";
+import {bigOutputNote, fillsContext, shortenResults} from "./big-output";
 import {type Run, resolveDir} from "./command-line";
 import {GIT_REASON, labOrigin, needsGitAsk} from "./git-ask";
 import {PREVIEW_REASON, previewFiles, previewQuestion} from "./git-preview";
-import {BULLET_REASON, hasBullet} from "./no-bullet";
+import {BULLET_REASON, hasBullet, unbullet} from "./no-bullet";
 import {CREDIT_REASON, commitOrPrDirs, hasCredit} from "./no-credit";
-import {breaksPlainMd, MD_REASON} from "./plain-md";
+import {isMd, plainMd} from "./plain-md";
 import {
   fileDir,
   leaksPrivate,
-  PRIVATE_REASON,
   privateTermPattern,
   repoLeaks,
   repoReason,
+  termReason,
   termWords,
 } from "./private-terms";
+import {errorKey, namesError, REPEAT_NOTE} from "./repeat-error";
 import {isRecursiveGrep, RG_REASON} from "./rg-only";
 import {
   dirtyFiles,
@@ -25,7 +34,31 @@ import {
 } from "./stage-guard";
 import {listsUnchecked, VERIFY_REASON} from "./verify-first";
 
-// A command the session folder's .claude settings allow skips the asking guards.
+// The allow rules for a tool in a folder's .claude settings.
+const rulesIn = async (
+  $: EngineInterface,
+  tool: string,
+  root: string,
+  files: string[],
+) => {
+  const texts = await Promise.all(
+    files.map((file) => $.fs.read(`${root}/.claude/${file}`).catch(() => "")),
+  );
+  return allowRules(texts.map(String), tool);
+};
+
+// The rules of the repo a cd or git -C moves to. Only its settings.local.json
+// counts: a cloned repo's settings.json is someone else's word.
+const rulesAt = async ($: EngineInterface, tool: string, dir: string) => {
+  const argv = ["git", "-C", dir, "rev-parse", "--show-toplevel"];
+  const top = await $.process.run(argv).catch(() => null);
+  if (top?.exitCode !== 0) return [];
+  return rulesIn($, tool, top.stdout.trim(), ["settings.local.json"]);
+};
+
+// A command skips the asking guards when the session folder's .claude settings
+// allow all of it, or when each git call the guards ask about is allowed by the
+// repo it runs in, whatever else the line holds.
 // shortcut: allow rules in ~/.claude/settings.json are not read; read them too if a global allow should quiet the guards.
 const allowedHere = async (
   $: EngineInterface,
@@ -33,12 +66,27 @@ const allowedHere = async (
   command: string,
 ) => {
   const cwd = await $.session.cwd();
-  const texts = await Promise.all(
-    SETTINGS_FILES.map((file) =>
-      $.fs.read(`${cwd}/.claude/${file}`).catch(() => ""),
-    ),
+  const here = await rulesIn($, tool, cwd, SETTINGS_FILES);
+  if (isAllowed(command, here)) return true;
+  const asking = askingCalls(command);
+  const allowed = await Promise.all(
+    asking.map(async ({dir, text}) => {
+      const rules = dir ? await rulesAt($, tool, resolveDir(dir, cwd)) : here;
+      return rules.some((rule) => rule.test(text));
+    }),
   );
-  return isAllowed(command, allowRules(texts.map(String), tool));
+  return allowed.length > 0 && allowed.every(Boolean);
+};
+
+// The off setting plus the guards the session folder switches off.
+const offHere = async ($: EngineInterface, off: Set<string>) => {
+  try {
+    const cwd = await $.session.cwd();
+    const text = await $.fs.read(`${cwd}/.claude/settings.local.json`);
+    return new Set([...off, ...repoOff(String(text))]);
+  } catch {
+    return off;
+  }
 };
 
 // What a guard decides: let the call on, deny it, or ask Run or Cancel first,
@@ -136,7 +184,8 @@ const commitLeaks = async ($: EngineInterface, command: string, g: Guarded) => {
 // A commit message or PR text holding a private term, or a commit or push that
 // would publish one from the repo's files: the deny, or undefined.
 const gitLeaks = async ($: EngineInterface, command: string, g: Guarded) => {
-  if (await commitLeaks($, command, g)) return {deny: PRIVATE_REASON};
+  if (await commitLeaks($, command, g))
+    return {deny: termReason(command, g.terms)};
   const places = await repoLeaks(
     (argv) => $.process.run(argv),
     command,
@@ -162,7 +211,7 @@ const fileLeaks = async (
     g.terms,
     g.lab,
   ))
-    ? {deny: PRIVATE_REASON}
+    ? {deny: termReason(text, g.terms)}
     : undefined;
 
 export const register: Register = (on, options) => {
@@ -177,17 +226,82 @@ export const register: Register = (on, options) => {
   };
   // stage-guard: the paths this session wrote through Write or Edit.
   const written = new Set<string>();
-  const isOn = (guards: Guard[]) => guards.filter(([name]) => !off.has(name));
+  const isOn = (offSet: Set<string>, guards: Guard[]) =>
+    guards.filter(([name]) => !offSet.has(name));
+  // repeat-error: how often each failure came back in this session.
+  const failures = new Map<string, number>();
+  const failedAgain = (key: string) => {
+    const count = (failures.get(key) ?? 0) + 1;
+    failures.set(key, count);
+    return count >= 2;
+  };
+
+  // big-output: a REPL or Poll result raises no tool.call, so it is shortened in
+  // the row it adds to the conversation. A failed save throws, and the engine
+  // then skips this hook and keeps the row whole.
+  on("session.append", {door: "tool-result"}, async ($, e, next) => {
+    const tool = e.origin.kind === "tool" ? e.origin.tool : "";
+    if (tool !== "REPL" && tool !== "Poll") return next(e);
+    if ((await offHere($, off)).has("big-output")) return next(e);
+    const save = async (name: string, text: string) => {
+      const dir =
+        (await $.env.get("TEMP")) ?? (await $.env.get("TMPDIR")) ?? "/tmp";
+      const path = `${dir.replaceAll("\\", "/")}/guards-big-output/${name}.txt`;
+      await $.fs.write(path, text);
+      return path;
+    };
+    const {content} = e.message;
+    const short = await shortenResults(content, save);
+    return next({...e, message: {...e.message, content: short}});
+  });
+
+  // Registered first, so it is the outermost hook and reads every result,
+  // the denies of the guards below included. A deny carries no context, so
+  // repeat-error adds its note to the deny text.
+  on("tool.call", async ($, e, next) => {
+    const result = await next(e);
+    // A guard denies every command it catches with one text, so its deny
+    // counts as repeated only when the same call is sent again.
+    const {tool_use_id: _id, ...call} = e;
+    const failure =
+      result.deny === undefined
+        ? result.isError
+          ? (result.text ?? "")
+          : undefined
+        : JSON.stringify(call);
+    const repeated =
+      failure !== undefined &&
+      namesError(failure) &&
+      failedAgain(
+        errorKey(e.tool, failure, "file_path" in e ? String(e.file_path) : ""),
+      ) &&
+      !(await offHere($, off)).has("repeat-error");
+    if (result.deny !== undefined)
+      return repeated ? {deny: `${result.deny}\n\n${REPEAT_NOTE}`} : result;
+    const size = result.text?.length ?? 0;
+    const isBig = fillsContext(e.tool_use_id, size);
+    const notes = [
+      ...(repeated ? [REPEAT_NOTE] : []),
+      ...(isBig && !(await offHere($, off)).has("big-output")
+        ? [bigOutputNote(size)]
+        : []),
+    ];
+    return notes.length
+      ? {...result, context: [...(result.context ?? []), ...notes]}
+      : result;
+  });
 
   on("tool.call", {tool: ["Bash", "PowerShell"]}, async ($, e, next) => {
     const {command, tool} = e;
     let allowed: Promise<boolean> | undefined;
     // shortcut: rg-only watches Bash only, as its README row says; add PowerShell if grep -r shows up there.
-    const guards = isOn([
+    const guards = isOn(await offHere($, off), [
       [
         "rg-only",
-        () =>
-          tool === "Bash" && isRecursiveGrep(command)
+        async () =>
+          tool === "Bash" &&
+          command.includes("grep") &&
+          isRecursiveGrep(command, await $.session.cwd())
             ? {deny: RG_REASON}
             : undefined,
       ],
@@ -210,12 +324,25 @@ export const register: Register = (on, options) => {
 
   on("tool.call", {tool: ["Write", "Edit"]}, async ($, e, next) => {
     const path = e.file_path;
-    const text = e.tool === "Write" ? e.content : e.new_string;
-    const guards = isOn([
-      [
-        "plain-md",
-        () => (breaksPlainMd(path, text) ? {deny: MD_REASON} : undefined),
-      ],
+    const offSet = await offHere($, off);
+    const added = e.tool === "Write" ? e.content : e.new_string;
+    // plain-md and no-bullet fix the text instead of denying, so the write lands on the first try.
+    const file =
+      e.tool === "Edit" && isMd(path)
+        ? String(await $.fs.read(path).catch(() => ""))
+        : "";
+    const old = e.tool === "Edit" ? e.old_string : "";
+    const plain = offSet.has("plain-md")
+      ? added
+      : (plainMd(path, added, file, old) ?? added);
+    const text = offSet.has("no-bullet") ? plain : unbullet(path, plain);
+    const call =
+      text === added
+        ? e
+        : e.tool === "Write"
+          ? {...e, content: text}
+          : {...e, new_string: text};
+    const guards = isOn(offSet, [
       [
         "no-bullet",
         () => (hasBullet(text) ? {deny: BULLET_REASON} : undefined),
@@ -225,19 +352,36 @@ export const register: Register = (on, options) => {
     const denied = await runGuards($, guards, async () => false);
     if (denied) return denied;
     written.add(path);
-    return next(e);
+    return next(call);
   });
 
-  // A main-loop answer that lists unchecked items gets one follow-up prompt;
-  // the answer to that prompt is never followed up again.
+  // A main-loop answer that lists unchecked items, asks two or more questions,
+  // or both, gets one follow-up prompt; its answer is never followed up again.
   let isFollowingUp = false;
   on("turn.complete", async ($, e, next) => {
     const result = await next(e);
     if (e.agentId !== undefined || e.reason !== "answer") return result;
     if (isFollowingUp) isFollowingUp = false;
-    else if (!off.has("verify-first") && listsUnchecked(e.answer)) {
-      isFollowingUp = true;
-      void $.prompt.submit({text: VERIFY_REASON});
+    else {
+      const unchecked = listsUnchecked(e.answer);
+      const asking = asksMany(e.answer);
+      if (unchecked || asking) {
+        const offSet = await offHere($, off);
+        const verify = unchecked && !offSet.has("verify-first");
+        const ask = asking && !offSet.has("ask-first");
+        const text =
+          verify && ask
+            ? BOTH_REASON
+            : verify
+              ? VERIFY_REASON
+              : ask
+                ? ASK_REASON
+                : undefined;
+        if (text) {
+          isFollowingUp = true;
+          void $.prompt.submit({text});
+        }
+      }
     }
     return result;
   });

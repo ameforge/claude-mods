@@ -2,7 +2,7 @@
   "author": {
     "name": "ame"
   },
-  "description": "Shared guards that turn agent rules into checks: rg over recursive grep, a confirmation for git commit and push outside your own repos, a preview before a git command discards uncommitted changes, a confirmation before git add -A stages another session's files, a check before a reply hands back unchecked items, no bold or italic in markdown, no bullet character U+2022 in any file, no attribution in commits or PRs, and no private work terms in your public repos.",
+  "description": "Turns agent rules into checks: asks before git commands that commit, push or discard work, blocks recursive grep over the whole tree, keeps bold text, bullet characters, attribution and private terms out of your files and commits, shortens or flags oversized tool results, flags repeated errors, and follows up answers that ask what a lookup could settle.",
   "name": "guards",
   "userConfig": {
     "labOwners": {
@@ -13,7 +13,7 @@
     },
     "off": {
       "default": "",
-      "description": "Guards to switch off, separated by spaces or commas: rg-only, git-ask, git-preview, stage-guard, verify-first, plain-md, no-bullet, no-credit, private-terms. Set it in a repo's .claude/settings.local.json to quiet the guards that ask, such as in a repo where commits run unattended.",
+      "description": "Guards to switch off, separated by spaces or commas: rg-only, git-ask, git-preview, stage-guard, verify-first, ask-first, plain-md, no-bullet, no-credit, private-terms, big-output, repeat-error. Applies in every repo; to switch one off in a single repo, set \"<guard>\": \"off\" under pluginConfigs guards@amemods options in that repo's .claude/settings.local.json.",
       "title": "Guards switched off",
       "type": "string"
     },
@@ -24,5 +24,5 @@
       "type": "string"
     }
   },
-  "version": "0.7.7"
+  "version": "0.13.4"
 }

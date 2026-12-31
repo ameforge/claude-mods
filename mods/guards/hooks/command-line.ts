@@ -10,7 +10,7 @@ export type Call = {dir?: string; words: string[]};
 
 export type GitCall = {args: string[]; dir?: string; sub: string};
 
-const unquote = (token: string) => token.replace(/^["']|["']$/g, "");
+const unquote = (token: string) => token.replace(/["']/g, "");
 
 const isAbsolute = (dir: string) => /^(?:[a-zA-Z]:)?[\\/]/.test(dir);
 const under = (base: string | undefined, dir: string) =>

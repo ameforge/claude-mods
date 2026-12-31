@@ -58,3 +58,61 @@ test("stage-guard skips its ask when the repo allows the command", async ($, on)
   expect(swept.deny).toBeUndefined();
   expect(asked.length).toBe(1);
 });
+
+// 2026-12-22: a commit sent with cd or git -C from one vibe repo to another
+// asked every time, and one of those dialogs held a session for an hour.
+test("git-ask is quiet when the repo a commit runs in allows it", async ($, on) => {
+  const OTHER = "D:/ws/other";
+  const WORK = "D:/ws/work";
+  const asked: string[] = [];
+  on("tool.call", (_$, e) => {
+    if (e.tool !== "AskUserQuestion") return {result: "ok"} as never;
+    asked.push("ask");
+    const question = e.questions[0]?.question ?? "";
+    return {
+      result: {answers: {[question]: "Run"}, questions: e.questions},
+    } as never;
+  });
+  on("session.cwd", () => ({value: ROOT}) as never);
+  on("fs.read", (_$, e) => {
+    const path = e.path.replace(/\\/g, "/");
+    const vibe = [ROOT, OTHER].some(
+      (root) => path === `${root}/.claude/settings.local.json`,
+    );
+    // The work repo's checked-in settings allow the commit, which does not count.
+    const shared = path === `${WORK}/.claude/settings.json`;
+    return {value: vibe || shared ? LOCAL : "{}"} as never;
+  });
+  on("process.run", (_$, e) => {
+    const top = e.argv.includes("rev-parse");
+    const dir = [OTHER, WORK].find((d) => e.argv[2]?.startsWith(d)) ?? ROOT;
+    const stdout = top ? `${dir}\n` : "";
+    const exitCode = e.argv.includes("get-url") ? 2 : 0;
+    return {value: {exitCode, stderr: "", stdout}} as never;
+  });
+  const asks = async (command: string) => {
+    asked.length = 0;
+    await $.tool.call({command, tool: "Bash"});
+    return asked.length > 0;
+  };
+  for (const command of [
+    'git status && git checkout -b x && git commit -m "a; git stash"',
+    `cd ${ROOT} && git add a.ts && git commit -m x | tail -1`,
+    `git -C '${OTHER}' commit -m x`,
+    `cd ${OTHER}/sub && git commit -m x && git log -1`,
+    `git commit -m "$(cat <<'EOF'\nfix: a\n\nbody\nEOF\n)"`,
+  ]) {
+    expect([command, await asks(command)]).toEqual([command, false]);
+  }
+  for (const command of [
+    "git commit -m x && git push",
+    `git -C ${WORK} commit -m x`,
+    `git commit -m x && cd ${WORK} && git commit -m y`,
+    `git commit -m "$(cat m)" && cd ${WORK} && git commit -m "y"`,
+    `git --git-dir=${WORK}/.git commit -m x`,
+    `(cd ${OTHER} && git status) && git commit -m x`,
+    `pushd ${OTHER} && popd && git commit -m x`,
+  ]) {
+    expect([command, await asks(command)]).toEqual([command, true]);
+  }
+});
