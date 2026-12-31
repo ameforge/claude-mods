@@ -18,14 +18,8 @@ const engine = (on: On) => {
   return ran;
 };
 
-test("no-bullet denies a bullet inside a line, in any file", async ($, on) => {
+test("no-bullet denies a bullet in a text file people read", async ($, on) => {
   const ran = engine(on);
-  const write = await $.tool.call({
-    content: `const label = "${BULLET} 5";`,
-    file_path: "hub/hub.js",
-    tool: "Write",
-  });
-  expect(write.deny).toContain(`No ${BULLET} character`);
   const edit = await $.tool.call({
     file_path: "README.md",
     new_string: `one ${BULLET} two`,
@@ -33,13 +27,35 @@ test("no-bullet denies a bullet inside a line, in any file", async ($, on) => {
     tool: "Edit",
   });
   expect(edit.deny).toContain(`No ${BULLET} character`);
-  const code = await $.tool.call({
-    content: `${BULLET} a list item`,
-    file_path: "notes.txt",
+  for (const file_path of ["notes.txt", "docs/a.mdx", "site/Index.HTML"]) {
+    const write = await $.tool.call({
+      content: `${BULLET} a list item`,
+      file_path,
+      tool: "Write",
+    });
+    expect([file_path, write.deny]).toEqual([
+      file_path,
+      expect.stringContaining(`No ${BULLET} character`),
+    ]);
+  }
+  expect(ran).toEqual([]);
+});
+
+test("no-bullet lets a code file keep its bullet", async ($, on) => {
+  const ran = engine(on);
+  const pattern = `ITEM = re.compile(r"^[-${BULLET}] ")`;
+  await $.tool.call({
+    content: pattern,
+    file_path: "scripts/md.py",
     tool: "Write",
   });
-  expect(code.deny).toContain(`No ${BULLET} character`);
-  expect(ran).toEqual([]);
+  await $.tool.call({
+    file_path: "hub/hub.js",
+    new_string: `${BULLET} one`,
+    old_string: "- one",
+    tool: "Edit",
+  });
+  expect(ran).toEqual([pattern, `${BULLET} one`]);
 });
 
 // 2026-12-13 to 12-19: 11 denies, mostly memory files, each costing the agent a second write.

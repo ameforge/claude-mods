@@ -334,7 +334,7 @@ export const register: Register = (on, options) => {
     const guards = isOn(offSet, [
       [
         "no-bullet",
-        () => (hasBullet(text) ? {deny: BULLET_REASON} : undefined),
+        () => (hasBullet(path, text) ? {deny: BULLET_REASON} : undefined),
       ],
       ["private-terms", () => fileLeaks($, path, text, g)],
     ]);
