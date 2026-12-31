@@ -61,7 +61,7 @@ test("stage-guard skips its ask when the repo allows the command", async ($, on)
 
 // 2026-12-22: a commit sent with cd or git -C from one vibe repo to another
 // asked every time, and one of those dialogs held a session for an hour.
-test("git-ask is quiet when the repo a commit runs in allows it", async ($, on) => {
+test("stage-guard is quiet when the repo a commit runs in allows it", async ($, on) => {
   const OTHER = "D:/ws/other";
   const WORK = "D:/ws/work";
   const asked: string[] = [];
@@ -86,9 +86,8 @@ test("git-ask is quiet when the repo a commit runs in allows it", async ($, on) 
   on("process.run", (_$, e) => {
     const top = e.argv.includes("rev-parse");
     const dir = [OTHER, WORK].find((d) => e.argv[2]?.startsWith(d)) ?? ROOT;
-    const stdout = top ? `${dir}\n` : "";
-    const exitCode = e.argv.includes("get-url") ? 2 : 0;
-    return {value: {exitCode, stderr: "", stdout}} as never;
+    const stdout = top ? `${dir}\n` : " M old.ts\0";
+    return {value: {exitCode: 0, stderr: "", stdout}} as never;
   });
   const asks = async (command: string) => {
     asked.length = 0;
@@ -96,22 +95,22 @@ test("git-ask is quiet when the repo a commit runs in allows it", async ($, on) 
     return asked.length > 0;
   };
   for (const command of [
-    'git status && git checkout -b x && git commit -m "a; git stash"',
-    `cd ${ROOT} && git add a.ts && git commit -m x | tail -1`,
-    `git -C '${OTHER}' commit -m x`,
-    `cd ${OTHER}/sub && git commit -m x && git log -1`,
-    `git commit -m "$(cat <<'EOF'\nfix: a\n\nbody\nEOF\n)"`,
+    'git status && git checkout -b x && git commit -am "a; git stash"',
+    `cd ${ROOT} && git add a.ts && git commit -am x | tail -1`,
+    `git -C '${OTHER}' commit -am x`,
+    `cd ${OTHER}/sub && git commit -am x && git log -1`,
+    "git commit -am x && git push",
+    `git commit -am "$(cat <<'EOF'\nfix: a\n\nbody\nEOF\n)"`,
   ]) {
     expect([command, await asks(command)]).toEqual([command, false]);
   }
   for (const command of [
-    "git commit -m x && git push",
-    `git -C ${WORK} commit -m x`,
-    `git commit -m x && cd ${WORK} && git commit -m y`,
-    `git commit -m "$(cat m)" && cd ${WORK} && git commit -m "y"`,
-    `git --git-dir=${WORK}/.git commit -m x`,
-    `(cd ${OTHER} && git status) && git commit -m x`,
-    `pushd ${OTHER} && popd && git commit -m x`,
+    `git -C ${WORK} commit -am x`,
+    `git commit -am x && cd ${WORK} && git commit -am y`,
+    `git commit -am "$(cat m)" && cd ${WORK} && git commit -am "y"`,
+    `git --git-dir=${WORK}/.git commit -am x`,
+    `(cd ${OTHER} && git status) && git commit -am x`,
+    `pushd ${OTHER} && popd && git commit -am x`,
   ]) {
     expect([command, await asks(command)]).toEqual([command, true]);
   }

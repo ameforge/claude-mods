@@ -9,13 +9,13 @@ import {
 import {ASK_REASON, asksMany, BOTH_REASON} from "./ask-first";
 import {bigOutputNote, fillsContext, shortenResults} from "./big-output";
 import {type Run, resolveDir} from "./command-line";
-import {GIT_REASON, labOrigin, needsGitAsk} from "./git-ask";
 import {PREVIEW_REASON, previewFiles, previewQuestion} from "./git-preview";
 import {BULLET_REASON, hasBullet, unbullet} from "./no-bullet";
 import {CREDIT_REASON, commitOrPrDirs, hasCredit} from "./no-credit";
 import {isMd, plainMd} from "./plain-md";
 import {
   fileDir,
+  labOrigin,
   leaksPrivate,
   privateTermPattern,
   repoLeaks,
@@ -115,16 +115,6 @@ const runGuards = async (
     if (answer !== "Run") return {deny: verdict.declined};
   }
   return undefined;
-};
-
-const gitAsk = async (
-  $: EngineInterface,
-  command: string,
-  lab: RegExp | null,
-): Promise<Verdict> => {
-  const run: Run = (argv) => $.process.run(argv);
-  if (!(await needsGitAsk(command, await $.session.cwd(), run, lab))) return;
-  return {ask: `${GIT_REASON}. Run it?`, declined: `Declined: ${GIT_REASON}`};
 };
 
 // The files a destructive git command would touch.
@@ -312,7 +302,6 @@ export const register: Register = (on, options) => {
       ["private-terms", () => gitLeaks($, command, g)],
       ["git-preview", () => gitPreview($, command)],
       ["stage-guard", () => stageGuard($, command, written)],
-      ["git-ask", () => gitAsk($, command, lab)],
     ]);
     return (
       (await runGuards($, guards, () => {

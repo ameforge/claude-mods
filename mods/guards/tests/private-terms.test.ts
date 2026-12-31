@@ -7,7 +7,10 @@ const ORIGINS: Record<string, string> = {
   [LAB]: "git@github.com:labowner/tools.git\n",
   [WORK]: "https://github.com/acme/app.git\n",
 };
-const options = {labOwners: "labowner", privateTerms: "ABC, acme-corp"};
+const options = {
+  labOwners: "other, LabOwner",
+  privateTerms: "ABC, acme-corp",
+};
 
 type Repo = {diff?: string; grep?: string; log?: string; untracked?: string};
 
@@ -106,6 +109,20 @@ test("private-terms checks nothing when no term is set", async ($, on) => {
 });
 
 test(
+  "private-terms checks nothing when no lab owner is set",
+  {options: {...options, labOwners: " , "}},
+  async ($, on) => {
+    const ran = engine(on, WORK);
+    await $.tool.call({
+      content: "Fixes ABC-101.",
+      file_path: `${WORK}/a.ts`,
+      tool: "Write",
+    });
+    expect(ran).toEqual(["Write"]);
+  },
+);
+
+test(
   "private-terms denies a commit when a changed or untracked file holds a term, however it was written",
   {options},
   async ($, on) => {
@@ -164,7 +181,7 @@ test(
 
 test(
   "private-terms judges the repo a commit runs in, through git -C, cd and git -c",
-  {options: {...options, off: "git-ask"}},
+  {options},
   async ($, on) => {
     const ran = engine(on, WORK);
     const intoLab = await $.tool.call({
@@ -178,7 +195,7 @@ test(
 
 test(
   "private-terms lets a commit through when a cd leaves the lab repo",
-  {options: {...options, off: "git-ask"}},
+  {options},
   async ($, on) => {
     const ran = engine(on, LAB);
     await $.tool.call({

@@ -2,7 +2,7 @@
 // without a guard's own Run or Cancel dialog, the way Claude Code itself skips
 // its prompt for it.
 
-import {calls, gitCalls, runs} from "./command-line";
+import {gitCalls} from "./command-line";
 import {stepFor} from "./git-preview";
 import {maskQuoted} from "./rg-only";
 
@@ -61,23 +61,14 @@ export const askingCalls = (command: string) => {
   if (UNSURE.test(command)) return [];
   // A quoted $( ) throws the masking off, so such a line is split as it stands.
   const masked = /\$\(|`/.test(command) ? command : maskQuoted(command);
-  return [
-    ...gitCalls(masked)
-      .filter(
-        ({args, sub}) =>
-          ["add", "commit", "push"].includes(sub) || stepFor(sub, args),
-      )
-      .map(({args, dir, sub}) => ({
-        dir,
-        text: ["git", sub, ...args].join(" "),
-      })),
-    ...calls(masked)
-      .filter((call) => runs(call, "gh", "pr", "create"))
-      .map(({dir, words}) => ({
-        dir,
-        text: words.slice(words.indexOf("gh")).join(" "),
-      })),
-  ];
+  return gitCalls(masked)
+    .filter(
+      ({args, sub}) => ["add", "commit"].includes(sub) || stepFor(sub, args),
+    )
+    .map(({args, dir, sub}) => ({
+      dir,
+      text: ["git", sub, ...args].join(" "),
+    }));
 };
 
 // Every part of a command line (split on && || ; | and newlines, quoted text

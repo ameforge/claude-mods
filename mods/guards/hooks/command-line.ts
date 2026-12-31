@@ -22,7 +22,7 @@ export const resolveDir = (dir: string | undefined, cwd: string) =>
 
 // Each command in a command line, split on && || ; | and newlines, with the
 // dir a cd before it points at. A dir holding $ or ~ is kept as written, so
-// git fails to find it and the guards stand aside or ask.
+// git fails to find it and the guards stand aside.
 export const calls = (command: string): Call[] => {
   const found: Call[] = [];
   let here: string | undefined;

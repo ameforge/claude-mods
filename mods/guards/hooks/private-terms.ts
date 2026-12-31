@@ -21,6 +21,12 @@ const escapeTerm = (term: string) =>
 export const termWords = (terms: string) =>
   terms.split(/[\s,]+/).filter(Boolean);
 
+// The origin pattern for the owners in the labOwners setting; null when none is set.
+export const labOrigin = (owners: string) => {
+  const names = termWords(owners).map(escapeTerm);
+  return names.length ? new RegExp(`[:/](?:${names.join("|")})/`, "i") : null;
+};
+
 export const privateTermPattern = (terms: string) => {
   const words = termWords(terms).map(escapeTerm);
   return words.length

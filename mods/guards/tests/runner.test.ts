@@ -2,6 +2,7 @@ import {expect, test} from "claude-code/testing";
 
 const LAB = "D:/ws/lab";
 const WORK = "D:/ws/work";
+// git-ask is gone; a setting that still names it must load.
 const ALL =
   "rg-only no-credit private-terms git-preview stage-guard git-ask plain-md no-bullet";
 
@@ -51,9 +52,12 @@ test("a dialog that fails counts as Cancel", async ($, on) => {
   on("session.cwd", () => ({value: WORK}) as never);
   on(
     "process.run",
-    () => ({value: {exitCode: 128, stderr: "", stdout: ""}}) as never,
+    () => ({value: {exitCode: 0, stderr: "", stdout: " M a.ts\0"}}) as never,
   );
-  const result = await $.tool.call({command: "git push", tool: "PowerShell"});
+  const result = await $.tool.call({
+    command: "git reset --hard",
+    tool: "PowerShell",
+  });
   expect(result.deny).toContain("Declined");
   expect(ran).toEqual([]);
 });
