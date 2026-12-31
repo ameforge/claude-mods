@@ -1,0 +1,6 @@
+#!/bin/sh
+# Installed by `pnpm install` (the prepare script points core.hooksPath here).
+set -e
+pnpm exec biome check
+pnpm typecheck
+pnpm test
