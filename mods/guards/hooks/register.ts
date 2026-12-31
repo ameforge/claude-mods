@@ -6,7 +6,6 @@ import {
   repoOff,
   SETTINGS_FILES,
 } from "./allowed";
-import {ASK_REASON, asksMany, BOTH_REASON} from "./ask-first";
 import {bigOutputNote, fillsContext, shortenResults} from "./big-output";
 import {type Run, resolveDir} from "./command-line";
 import {PREVIEW_REASON, previewFiles, previewQuestion} from "./git-preview";
@@ -32,7 +31,6 @@ import {
   stageQuestion,
   sweepDir,
 } from "./stage-guard";
-import {listsUnchecked, VERIFY_REASON} from "./verify-first";
 
 // The allow rules for a tool in a folder's .claude settings.
 const rulesIn = async (
@@ -342,36 +340,5 @@ export const register: Register = (on, options) => {
     if (denied) return denied;
     written.add(path);
     return next(call);
-  });
-
-  // A main-loop answer that lists unchecked items, asks two or more questions,
-  // or both, gets one follow-up prompt; its answer is never followed up again.
-  let isFollowingUp = false;
-  on("turn.complete", async ($, e, next) => {
-    const result = await next(e);
-    if (e.agentId !== undefined || e.reason !== "answer") return result;
-    if (isFollowingUp) isFollowingUp = false;
-    else {
-      const unchecked = listsUnchecked(e.answer);
-      const asking = asksMany(e.answer);
-      if (unchecked || asking) {
-        const offSet = await offHere($, off);
-        const verify = unchecked && !offSet.has("verify-first");
-        const ask = asking && !offSet.has("ask-first");
-        const text =
-          verify && ask
-            ? BOTH_REASON
-            : verify
-              ? VERIFY_REASON
-              : ask
-                ? ASK_REASON
-                : undefined;
-        if (text) {
-          isFollowingUp = true;
-          void $.prompt.submit({text});
-        }
-      }
-    }
-    return result;
   });
 };

@@ -137,11 +137,10 @@ test("stage-guard asks in a repo reached through git -C", async ($, on) => {
 });
 
 test(
-  "stage-guard and verify-first stand aside when the off setting names them",
-  {options: {off: "stage-guard, verify-first"}},
+  "stage-guard stands aside when the off setting names it",
+  {options: {off: "stage-guard, plain-md"}},
   async ($, on) => {
     const asked: string[] = [];
-    const prompts: string[] = [];
     on("tool.call", (_$, e) => {
       if (e.tool === "AskUserQuestion") asked.push("ask");
       return {result: "ok"} as never;
@@ -153,21 +152,9 @@ test(
       const stdout = top ? `${ROOT}\n` : " M old.ts\0";
       return {value: {exitCode: 0, stderr: "", stdout}} as never;
     });
-    on("turn.complete", () => ({text: ""}) as never);
-    on("prompt.submit", (_$, e) => {
-      prompts.push(e.text);
-      return {text: e.text};
-    });
     await $.session.start({cwd: ROOT, isInteractive: true, surface: null});
     const swept = await $.tool.call({command: "git add -A", tool: "Bash"});
-    await $.turn.complete({
-      answer: "Not checked: the CI run",
-      durationMs: 1,
-      isAborted: false,
-      reason: "answer",
-    } as never);
     expect(swept.deny).toBeUndefined();
     expect(asked).toEqual([]);
-    expect(prompts).toEqual([]);
   },
 );

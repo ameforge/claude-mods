@@ -2,9 +2,9 @@ import {expect, test} from "claude-code/testing";
 
 const LAB = "D:/ws/lab";
 const WORK = "D:/ws/work";
-// git-ask is gone; a setting that still names it must load.
+// git-ask, ask-first and verify-first are gone; a setting that still names them must load.
 const ALL =
-  "rg-only no-credit private-terms git-preview stage-guard git-ask plain-md no-bullet";
+  "rg-only no-credit private-terms git-preview stage-guard git-ask ask-first verify-first plain-md no-bullet";
 
 test(
   "every guard stands aside when the off setting names it",

@@ -2,7 +2,7 @@
   "author": {
     "name": "ame"
   },
-  "description": "Turns agent rules into checks: asks before git commands that discard work or stage files the session did not edit, blocks recursive grep over the whole tree, keeps bold text, bullet characters, attribution and private terms out of your files and commits, shortens or flags oversized tool results, flags repeated errors, and follows up answers that ask what a lookup could settle.",
+  "description": "Turns agent rules into checks: asks before git commands that discard work or stage files the session did not edit, blocks recursive grep over the whole tree, keeps bold text, bullet characters, attribution and private terms out of your files and commits, shortens or flags oversized tool results, and flags repeated errors.",
   "name": "guards",
   "userConfig": {
     "labOwners": {
@@ -13,7 +13,7 @@
     },
     "off": {
       "default": "",
-      "description": "Guards to switch off, separated by spaces or commas: rg-only, git-preview, stage-guard, verify-first, ask-first, plain-md, no-bullet, no-credit, private-terms, big-output, repeat-error. Applies in every repo; to switch one off in a single repo, set \"<guard>\": \"off\" under pluginConfigs guards@amemods options in that repo's .claude/settings.local.json.",
+      "description": "Guards to switch off, separated by spaces or commas: rg-only, git-preview, stage-guard, plain-md, no-bullet, no-credit, private-terms, big-output, repeat-error. Applies in every repo; to switch one off in a single repo, set \"<guard>\": \"off\" under pluginConfigs guards@amemods options in that repo's .claude/settings.local.json.",
       "title": "Guards switched off",
       "type": "string"
     },
@@ -24,5 +24,5 @@
       "type": "string"
     }
   },
-  "version": "0.14.0"
+  "version": "0.15.0"
 }
